@@ -174,6 +174,8 @@ struct Silverfish {
     window: Option<window::Id>,
     /// Developer aid: keys to type once the first folder is read.
     pending_keys: Option<String>,
+    /// How Enter peeks at files.
+    peeker: open::Peeker,
 }
 
 impl Silverfish {
@@ -205,6 +207,7 @@ impl Silverfish {
         };
         let mut app = Self {
             favourites: places::favourites(&config.favourites, &home),
+            peeker: open::Peeker::find(config.peek.as_deref(), &home),
             locations: places::locations(&home),
             home,
             folder: PathBuf::new(),
@@ -401,7 +404,10 @@ impl Silverfish {
                 };
                 match entry.kind {
                     Kind::Folder => self.go(entry.path, None),
-                    Kind::File => self.hand_over(&entry, open::peek),
+                    Kind::File => {
+                        let peeker = self.peeker.clone();
+                        self.hand_over(&entry, |path| peeker.peek(path))
+                    }
                     Kind::Broken => {
                         self.show(Toast::plain("This link points nowhere"));
                         Task::none()
@@ -463,7 +469,11 @@ impl Silverfish {
     }
 
     /// Hands `entry` to another app with `how`, saying so if that fails.
-    fn hand_over(&mut self, entry: &Entry, how: fn(&Path) -> std::io::Result<()>) -> Task<Msg> {
+    fn hand_over(
+        &mut self,
+        entry: &Entry,
+        how: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Task<Msg> {
         if entry.kind == Kind::Broken {
             self.show(Toast::plain("This link points nowhere"));
         } else if let Err(e) = how(&entry.path) {
@@ -1044,6 +1054,7 @@ mod tests {
             now: Instant::now(),
             window: None,
             pending_keys: None,
+            peeker: open::Peeker::DefaultApp,
         };
         let _ = app.go(root.to_path_buf(), None);
         finish(&mut app);

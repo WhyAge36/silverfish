@@ -9,6 +9,7 @@
 //! ```toml
 //! favourites = ["~", "~/Documents", "~/Programming"]
 //! show_hidden = false
+//! peek = "/path/to/peek"   # optional; found on its own when installed
 //!
 //! [theme]
 //! accent = "#78baff"
@@ -26,6 +27,9 @@ pub struct Config {
     pub favourites: Vec<String>,
     /// Whether hidden items show at startup; `.` toggles it.
     pub show_hidden: bool,
+    /// The `peek` tool Enter uses for files, as a path or a name. Unset, it
+    /// is looked for; without it, Quick Look itself (or the default app).
+    pub peek: Option<String>,
     pub theme: Theme,
 }
 
@@ -34,6 +38,7 @@ impl Default for Config {
         Self {
             favourites: crate::places::default_favourites(),
             show_hidden: false,
+            peek: None,
             theme: Theme::default(),
         }
     }
