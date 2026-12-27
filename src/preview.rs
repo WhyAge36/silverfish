@@ -26,10 +26,12 @@ pub enum Preview {
     Folder(Result<(Vec<Entry>, usize), String>),
     Image(image::Handle),
     Svg(svg::Handle),
-    /// The start of a text file; `cut` when there is more.
+    /// The start of a text file; `cut` when there is more. Code comes
+    /// coloured too.
     Text {
         text: String,
         cut: bool,
+        code: Option<crate::highlight::Spans>,
     },
     /// Nothing to show beyond the facts.
     Nothing,
@@ -358,8 +360,10 @@ fn text(path: &Path, size: u64) -> Option<Preview> {
     if lines.next().is_some() {
         cut = true;
     }
+    let text = text.trim_end().to_owned();
     Some(Preview::Text {
-        text: text.trim_end().to_owned(),
+        code: crate::highlight::highlight(path, &text),
+        text,
         cut,
     })
 }
@@ -388,7 +392,7 @@ mod tests {
         std::fs::write(root.join("sub/seen"), "").unwrap();
 
         match make(&entry(&root.join("notes.md")), false, || true) {
-            Preview::Text { text, cut } => {
+            Preview::Text { text, cut, .. } => {
                 assert_eq!(text, "# Title\n    indented");
                 assert!(!cut);
             }
@@ -433,7 +437,7 @@ mod tests {
         let path = dir.path().join("long.txt");
         std::fs::write(&path, "line\n".repeat(1000)).unwrap();
         match make(&entry(&path), false, || true) {
-            Preview::Text { text, cut } => {
+            Preview::Text { text, cut, .. } => {
                 assert_eq!(text.lines().count(), TEXT_LINES);
                 assert!(cut);
             }

@@ -7,6 +7,7 @@
 mod bin;
 mod config;
 mod fs;
+mod highlight;
 mod icons;
 mod open;
 mod ops;
@@ -313,6 +314,8 @@ impl Silverfish {
             Err(e) => (Config::default(), Some(e)),
         };
         style::init(config.theme.palette());
+        highlight::init(&config.syntax);
+        highlight::warm();
         // `silverfish <path>`: a folder opens, a file opens its folder with
         // the file selected.
         let start = std::env::args_os()
@@ -1883,17 +1886,34 @@ impl Silverfish {
             )
             .center(Length::Fill)
             .into(),
-            Some(Preview::Text { text: body, cut }) => {
-                let mut body = column![
-                    text(body.as_str())
+            Some(Preview::Text {
+                text: body,
+                cut,
+                code,
+            }) => {
+                let faded = |c: Color| Color { a: c.a * fade, ..c };
+                let shown: Element<'_, Msg> = match code {
+                    Some(spans) => iced::widget::rich_text(
+                        spans
+                            .iter()
+                            .map(|(hue, run)| {
+                                iced::widget::span::<(), iced::Font>(run.as_str())
+                                    .color(faded(highlight::colour(*hue)))
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .size(12)
+                    .font(iced::Font::MONOSPACE)
+                    .wrapping(text::Wrapping::None)
+                    .into(),
+                    None => text(body.as_str())
                         .size(12)
                         .font(iced::Font::MONOSPACE)
-                        .color(Color {
-                            a: fade,
-                            ..style::muted()
-                        })
+                        .color(faded(style::muted()))
                         .wrapping(text::Wrapping::None)
-                ];
+                        .into(),
+                };
+                let mut body = column![shown];
                 if *cut {
                     body = body.push(text("...").size(12).color(style::faint()));
                 }

@@ -15,6 +15,14 @@
 //!
 //! [theme]
 //! accent = "#78baff"
+//!
+//! [syntax]                 # code in the preview; all optional
+//! keyword = "#c678dd"
+//! function = "#61afef"
+//! string = "#98c379"
+//! type = "#e5c07b"
+//! constant = "#d19a66"
+//! comment = "#5c6370"
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -38,6 +46,8 @@ pub struct Config {
     /// these words. Empty for an editor with its own window.
     pub terminal: Vec<String>,
     pub theme: Theme,
+    /// Colours for code in the preview.
+    pub syntax: crate::highlight::Colours,
 }
 
 impl Default for Config {
@@ -49,6 +59,7 @@ impl Default for Config {
             editor: "nvim".into(),
             terminal: crate::open::default_terminal(),
             theme: Theme::default(),
+            syntax: Default::default(),
         }
     }
 }
@@ -78,6 +89,7 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
         let config: Self = toml::from_str(text).map_err(|e| e.message().to_owned())?;
         config.theme.check()?;
+        config.syntax.check()?;
         Ok(config)
     }
 }
