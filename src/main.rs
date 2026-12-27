@@ -8,12 +8,15 @@ mod config;
 mod fs;
 mod icons;
 mod open;
+mod ops;
 mod places;
 mod preview;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use iced::event;
 use iced::font::Weight;
@@ -45,6 +48,7 @@ const PATH_BAR: f32 = 30.0;
 const LIST_ID: &str = "list";
 const FILTER_ID: &str = "filter";
 const PATH_ID: &str = "path";
+const RENAME_ID: &str = "rename";
 
 fn main() -> iced::Result {
     iced::application(Silverfish::new, Silverfish::update, Silverfish::view)
@@ -81,6 +85,12 @@ enum Action {
     Favourite(usize),
     ToggleHidden,
     Escape,
+    Rename,
+    NewFolder,
+    /// Asks first; the same key again moves to the bin.
+    Delete,
+    Copy,
+    Paste,
 }
 
 /// The action for a typed key. Matches what the key types, not the key
@@ -109,6 +119,11 @@ fn action_for(typed: Key<&str>, shift: bool) -> Option<Action> {
         Key::Character("/") => Action::Filter,
         Key::Character("g") => Action::GoTo,
         Key::Character(".") => Action::ToggleHidden,
+        Key::Character("r") => Action::Rename,
+        Key::Character("n") => Action::NewFolder,
+        Key::Character("d") => Action::Delete,
+        Key::Character("y") => Action::Copy,
+        Key::Character("p") => Action::Paste,
         Key::Named(Named::Escape) => Action::Escape,
         Key::Character(digit) => match digit.parse::<usize>() {
             Ok(n @ 1..=9) => Action::Favourite(n - 1),
@@ -139,6 +154,35 @@ enum Msg {
     Frame(Instant),
     /// The preview for an item is made.
     Previewed(PathBuf, Box<Preview>),
+    RenameChanged(String),
+    RenameSubmit,
+    /// Items went to the bin (how many), or did not.
+    Binned(Result<usize, String>),
+    Transfer(TransferEvent),
+    /// Something in the folder changed on disk.
+    Changed,
+}
+
+/// News from a copy or move running on its own thread.
+#[derive(Debug, Clone)]
+enum TransferEvent {
+    Progress(ops::Progress),
+    Done(Result<Vec<PathBuf>, (Vec<PathBuf>, ops::Stopped)>),
+}
+
+/// A copy or move under way.
+struct Transfer {
+    mode: ops::Mode,
+    count: usize,
+    progress: ops::Progress,
+    cancel: Arc<AtomicBool>,
+    dest: PathBuf,
+}
+
+/// Items picked up with Space, carried while it is held.
+struct Grab {
+    items: Vec<PathBuf>,
+    from: PathBuf,
 }
 
 struct Silverfish {
@@ -187,6 +231,20 @@ struct Silverfish {
     /// Whether the filter field has the keyboard; clicking the list takes
     /// it away, and the keys work again.
     filter_focused: bool,
+    /// The item being renamed and the name typed so far.
+    rename: Option<(PathBuf, String)>,
+    /// Focus the rename field once the folder is read (for a new folder,
+    /// whose row is not there yet).
+    focus_rename: bool,
+    /// Items waiting for a second `d` to go to the bin.
+    delete_pending: Option<Vec<PathBuf>>,
+    /// Items copied with `y`, for `p`.
+    clipboard: Option<Vec<PathBuf>>,
+    grab: Option<Grab>,
+    transfer: Option<Transfer>,
+    /// The item to put the cursor on when the folder is next read: one
+    /// just made, renamed or pasted.
+    select_next: Option<PathBuf>,
 }
 
 impl Silverfish {
@@ -222,6 +280,13 @@ impl Silverfish {
             preview: None,
             preview_wanted: None,
             filter_focused: false,
+            rename: None,
+            focus_rename: false,
+            delete_pending: None,
+            clipboard: None,
+            grab: None,
+            transfer: None,
+            select_next: None,
             locations: places::locations(&home),
             home,
             folder: PathBuf::new(),
@@ -281,6 +346,8 @@ impl Silverfish {
             self.selected.clear();
             self.filter = None;
             self.filter_focused = false;
+            self.rename = None;
+            self.delete_pending = None;
             self.scroll = Scroll {
                 offset: 0.0,
                 ..self.scroll
@@ -311,11 +378,17 @@ impl Silverfish {
     fn loaded(&mut self, result: Result<Vec<Entry>, String>) -> Task<Msg> {
         // A folder read again keeps its cursor; a new one gets back the
         // item last under the cursor there.
-        let keep = if self.entries_folder == self.folder {
-            self.current().map(|e| e.path.clone())
-        } else {
-            self.remembered.get(&self.folder).cloned()
-        };
+        let same = self.entries_folder == self.folder;
+        let keep = self.select_next.take().or_else(|| {
+            if same {
+                self.current().map(|e| e.path.clone())
+            } else {
+                self.remembered.get(&self.folder).cloned()
+            }
+        });
+        // An item that went away leaves the cursor where it was, on the
+        // next one.
+        let fallback = if same { self.cursor } else { 0 };
         self.entries_folder = self.folder.clone();
         match result {
             Ok(entries) => {
@@ -330,9 +403,27 @@ impl Silverfish {
         // Selected items that are gone are no longer selected.
         let present: BTreeSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
         self.selected.retain(|p| present.contains(p));
+        if self
+            .rename
+            .as_ref()
+            .is_some_and(|(path, _)| !present.contains(path))
+        {
+            self.rename = None;
+        }
         self.refilter(keep.as_deref());
+        if keep.is_none() || self.current().map(|e| &e.path) != keep.as_ref() {
+            self.cursor = fallback.min(self.shown.len().saturating_sub(1));
+        }
+        let focus = if std::mem::take(&mut self.focus_rename) && self.rename.is_some() {
+            Task::batch([
+                operation::focus(RENAME_ID),
+                operation::move_cursor_to_end(RENAME_ID),
+            ])
+        } else {
+            Task::none()
+        };
         let reveal = self.reveal();
-        Task::batch([reveal, self.type_pending_keys()])
+        Task::batch([reveal, focus, self.type_pending_keys()])
     }
 
     /// Recomputes what the list shows, keeping `keep` under the cursor if
@@ -390,7 +481,117 @@ impl Silverfish {
         }
     }
 
+    /// What an action works on: the selection, else the item under the
+    /// cursor. In list order.
+    fn targets(&self) -> Vec<PathBuf> {
+        if self.selected.is_empty() {
+            self.current()
+                .map(|e| vec![e.path.clone()])
+                .unwrap_or_default()
+        } else {
+            self.shown
+                .iter()
+                .map(|&i| &self.entries[i].path)
+                .filter(|p| self.selected.contains(*p))
+                .cloned()
+                .collect()
+        }
+    }
+
+    fn in_bin(&self) -> bool {
+        self.folder.starts_with(places::bin(&self.home))
+    }
+
+    /// Starts copying or moving `items` into the folder shown, on its own
+    /// thread.
+    fn start_transfer(&mut self, items: Vec<PathBuf>, mode: ops::Mode) -> Task<Msg> {
+        if items.is_empty() {
+            return Task::none();
+        }
+        if self.transfer.is_some() {
+            self.show(Toast::plain("One at a time: wait for this one to finish"));
+            return Task::none();
+        }
+        let dest = self.folder.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.transfer = Some(Transfer {
+            mode,
+            count: items.len(),
+            progress: ops::Progress::default(),
+            cancel: cancel.clone(),
+            dest: dest.clone(),
+        });
+        let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+        std::thread::spawn(move || {
+            // A few updates a second are plenty to draw.
+            let mut told = Instant::now();
+            let result = ops::transfer(&items, &dest, mode, &cancel, |p| {
+                if told.elapsed() >= Duration::from_millis(80) {
+                    told = Instant::now();
+                    let _ = tx.unbounded_send(TransferEvent::Progress(p));
+                }
+            });
+            let _ = tx.unbounded_send(TransferEvent::Done(result));
+        });
+        Task::run(rx, Msg::Transfer)
+    }
+
+    fn transfer_done(
+        &mut self,
+        result: Result<Vec<PathBuf>, (Vec<PathBuf>, ops::Stopped)>,
+    ) -> Task<Msg> {
+        let Some(transfer) = self.transfer.take() else {
+            return Task::none();
+        };
+        let (copying, copied) = match transfer.mode {
+            ops::Mode::Copy => ("copy", "Copied"),
+            ops::Mode::Move => ("move", "Moved"),
+        };
+        let placed = match result {
+            Ok(placed) => {
+                self.show(Toast::plain(format!(
+                    "{copied} {}",
+                    count_items(placed.len())
+                )));
+                placed
+            }
+            Err((placed, ops::Stopped::Cancelled)) => {
+                self.show(Toast::plain(format!(
+                    "Stopped; {} of {} done",
+                    placed.len(),
+                    transfer.count
+                )));
+                placed
+            }
+            Err((placed, ops::Stopped::Failed(e))) => {
+                eprintln!("silverfish: {copying}: {e}");
+                self.show(Toast::plain(format!("Could not {copying}: {e}")));
+                placed
+            }
+        };
+        if transfer.dest == self.folder {
+            self.select_next = placed.first().cloned();
+        }
+        self.load()
+    }
+
+    /// Drops what Space carried into the folder shown.
+    fn drop_grab(&mut self) -> Task<Msg> {
+        let Some(grab) = self.grab.take() else {
+            return Task::none();
+        };
+        if grab.from == self.folder {
+            // Put back where it was.
+            return Task::none();
+        }
+        self.selected.clear();
+        self.start_transfer(grab.items, ops::Mode::Move)
+    }
+
     fn act(&mut self, action: Action) -> Task<Msg> {
+        if action != Action::Delete {
+            self.delete_pending = None;
+        }
         match action {
             Action::Move { step, extend } => {
                 if self.shown.is_empty() {
@@ -472,7 +673,12 @@ impl Silverfish {
                 self.reveal()
             }
             Action::Escape => {
-                if self.path_input.take().is_some() {
+                if self.rename.take().is_some() {
+                } else if let Some(transfer) = &self.transfer {
+                    transfer.cancel.store(true, Ordering::Relaxed);
+                } else if self.grab.take().is_some() {
+                    self.show(Toast::plain("Put back"));
+                } else if self.path_input.take().is_some() {
                 } else if self.filter.is_some() {
                     self.filter = None;
                     self.filter_focused = false;
@@ -484,6 +690,74 @@ impl Silverfish {
                 }
                 Task::none()
             }
+            Action::Rename => {
+                let Some(entry) = self.current() else {
+                    return Task::none();
+                };
+                self.rename = Some((entry.path.clone(), entry.name.clone()));
+                Task::batch([
+                    operation::focus(RENAME_ID),
+                    operation::move_cursor_to_end(RENAME_ID),
+                ])
+            }
+            Action::NewFolder => match ops::new_folder(&self.folder) {
+                Ok(path) => {
+                    let name = folder_name(&path);
+                    self.select_next = Some(path.clone());
+                    self.rename = Some((path, name));
+                    self.focus_rename = true;
+                    self.selected.clear();
+                    self.load()
+                }
+                Err(e) => {
+                    self.show(Toast::plain(format!("Could not make a folder: {e}")));
+                    Task::none()
+                }
+            },
+            Action::Delete => {
+                let targets = self.targets();
+                if targets.is_empty() {
+                    return Task::none();
+                }
+                if self.in_bin() {
+                    self.delete_pending = None;
+                    self.show(Toast::plain("This is already in the bin"));
+                    return Task::none();
+                }
+                if self.delete_pending.as_ref() != Some(&targets) {
+                    self.delete_pending = Some(targets);
+                    return Task::none();
+                }
+                self.delete_pending = None;
+                let count = targets.len();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || ops::to_bin(&targets).map(|()| count))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Msg::Binned,
+                )
+            }
+            Action::Copy => {
+                let targets = self.targets();
+                if targets.is_empty() {
+                    return Task::none();
+                }
+                self.show(Toast::with_hint(
+                    format!("Copied {}", count_items(targets.len())),
+                    "p to paste",
+                ));
+                self.clipboard = Some(targets);
+                Task::none()
+            }
+            Action::Paste => match self.clipboard.clone() {
+                Some(items) => self.start_transfer(items, ops::Mode::Copy),
+                None => {
+                    self.show(Toast::with_hint("Nothing to paste", "y to copy"));
+                    Task::none()
+                }
+            },
         }
     }
 
@@ -503,8 +777,34 @@ impl Silverfish {
     }
 
     fn key(&mut self, event: keyboard::Event) -> Task<Msg> {
-        let typing = self.path_input.is_some() || (self.filter.is_some() && self.filter_focused);
+        let typing = self.path_input.is_some()
+            || self.rename.is_some()
+            || (self.filter.is_some() && self.filter_focused);
         match event {
+            keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Space),
+                repeat,
+                ..
+            } if !typing => {
+                if let Some(used) = &mut self.shift {
+                    *used = true;
+                }
+                self.delete_pending = None;
+                if !repeat && self.grab.is_none() {
+                    let items = self.targets();
+                    if !items.is_empty() {
+                        self.grab = Some(Grab {
+                            items,
+                            from: self.folder.clone(),
+                        });
+                    }
+                }
+                Task::none()
+            }
+            keyboard::Event::KeyReleased {
+                key: Key::Named(Named::Space),
+                ..
+            } => self.drop_grab(),
             keyboard::Event::KeyPressed {
                 key: Key::Named(Named::Shift),
                 repeat,
@@ -535,7 +835,12 @@ impl Silverfish {
                 if modifiers.command() || modifiers.control() {
                     return Task::none();
                 }
-                match action_for(modified_key.as_ref(), modifiers.shift()) {
+                let action = action_for(modified_key.as_ref(), modifiers.shift());
+                // Any key but d again takes back the question.
+                if action != Some(Action::Delete) {
+                    self.delete_pending = None;
+                }
+                match action {
                     // While typing a path only Escape is a key; the filter
                     // still lets the arrows move through what it shows.
                     Some(Action::Escape) => self.act(Action::Escape),
@@ -597,6 +902,12 @@ impl Silverfish {
             Msg::Go(path) => return self.go(path, None),
             Msg::Click(i) => {
                 self.filter_focused = false;
+                self.delete_pending = None;
+                if self.rename.as_ref().is_some_and(|(path, _)| {
+                    self.shown.get(i).map(|&e| &self.entries[e].path) != Some(path)
+                }) {
+                    self.rename = None;
+                }
                 if i < self.shown.len() {
                     self.cursor = i;
                 }
@@ -657,13 +968,62 @@ impl Silverfish {
                 }
             }
             Msg::Focus(focused) => {
-                // A Shift released in another app never reaches us.
+                // A Shift or Space released in another app never reaches us.
                 self.shift = None;
+                self.grab = None;
                 if focused {
                     // Things may have changed while away.
                     self.preview_wanted = None;
                     return self.load();
                 }
+            }
+            Msg::RenameChanged(name) => {
+                if let Some((_, typed)) = &mut self.rename {
+                    *typed = name;
+                }
+            }
+            Msg::RenameSubmit => {
+                let Some((path, name)) = self.rename.take() else {
+                    return Task::none();
+                };
+                match ops::rename(&path, &name) {
+                    Ok(renamed) => {
+                        self.selected.remove(&path);
+                        self.select_next = Some(renamed);
+                        return self.load();
+                    }
+                    Err(e) => {
+                        // Keep typing: the name stays for another try.
+                        self.rename = Some((path, name));
+                        self.show(Toast::plain(e));
+                    }
+                }
+            }
+            Msg::Binned(result) => {
+                match result {
+                    Ok(count) => {
+                        self.selected.clear();
+                        self.show(Toast::plain(format!(
+                            "Moved {} to the bin",
+                            count_items(count)
+                        )));
+                    }
+                    Err(e) => {
+                        eprintln!("silverfish: bin: {e}");
+                        self.show(Toast::plain(format!("Could not move to the bin: {e}")));
+                    }
+                }
+                return self.load();
+            }
+            Msg::Transfer(TransferEvent::Progress(progress)) => {
+                if let Some(transfer) = &mut self.transfer {
+                    transfer.progress = progress;
+                }
+            }
+            Msg::Transfer(TransferEvent::Done(result)) => return self.transfer_done(result),
+            Msg::Changed => {
+                self.preview_wanted = None;
+                return self.load();
             }
             Msg::Previewed(path, made) => {
                 if self.preview_wanted.as_ref() == Some(&path) {
@@ -719,11 +1079,12 @@ impl Silverfish {
                     ),
                     event::Status::Captured,
                 ) => Some(Msg::Key(e)),
-                // A released Shift must always arrive, or it would seem held.
+                // A released Shift or Space must always arrive, or it would
+                // seem held.
                 (
                     iced::Event::Keyboard(
                         e @ keyboard::Event::KeyReleased {
-                            key: Key::Named(Named::Shift),
+                            key: Key::Named(Named::Shift | Named::Space),
                             ..
                         },
                     ),
@@ -734,7 +1095,41 @@ impl Silverfish {
                 _ => None,
             }),
             window::open_events().map(Msg::WindowOpened),
+            Subscription::run_with(self.folder.clone(), watch_folder),
         ])
+    }
+
+    /// The pill for what is under way, if anything.
+    fn held(&self) -> Option<Toast> {
+        if let Some(t) = &self.transfer {
+            let verb = match t.mode {
+                ops::Mode::Copy => "Copying",
+                ops::Mode::Move => "Moving",
+            };
+            let percent = (t.progress.done * 100)
+                .checked_div(t.progress.total)
+                .unwrap_or(0);
+            return Some(Toast::with_hint(
+                format!("{verb} {}  {percent}%", count_items(t.count)),
+                "Esc to stop",
+            ));
+        }
+        if let Some(grab) = &self.grab {
+            let what = count_items(grab.items.len());
+            let text = if grab.from == self.folder {
+                format!("Carrying {what}")
+            } else {
+                format!("Release to move {what} into {}", folder_name(&self.folder))
+            };
+            return Some(Toast::with_hint(text, "Esc to put back"));
+        }
+        if let Some(pending) = &self.delete_pending {
+            return Some(Toast::with_hint(
+                format!("Move {} to the bin?", count_items(pending.len())),
+                "d again",
+            ));
+        }
+        None
     }
 
     fn view(&self) -> Element<'_, Msg> {
@@ -753,17 +1148,19 @@ impl Silverfish {
         .on_press(Msg::DragWindow);
 
         let preview = self.preview();
-        let preview: Element<'_, Msg> = match &self.toast {
-            Some((toast, since)) => iced::widget::stack![
-                preview,
-                toast.view(
+        // Something waiting (a copy, carried items, a question) holds its
+        // pill in place; otherwise a toast floats by.
+        let pill: Option<(Element<'_, Msg>, f32)> = match (self.held(), &self.toast) {
+            (Some(held), _) => Some((held.pill(1.0), 1.0)),
+            (None, Some((toast, since))) => {
+                let alpha = toast.alpha(
                     self.now
                         .max(Instant::now())
-                        .saturating_duration_since(*since)
-                )
-            ]
-            .into(),
-            None => preview,
+                        .saturating_duration_since(*since),
+                );
+                Some((toast.pill(alpha), alpha))
+            }
+            (None, None) => None,
         };
 
         let body = row![
@@ -779,12 +1176,28 @@ impl Silverfish {
         .spacing(6)
         .height(Length::Fill);
 
-        container(column![top, body, self.path_bar()].spacing(6))
+        let window: Element<'_, Msg> = container(column![top, body, self.path_bar()].spacing(6))
             .padding([6, 10])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(style::window)
-            .into()
+            .into();
+        // Messages sit over the path bar's end, clear of the list and the
+        // preview's text.
+        match pill {
+            Some((pill, alpha)) => iced::widget::stack![
+                window,
+                container(pill)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::End)
+                    .align_y(Alignment::End)
+                    // Rises a little as it appears.
+                    .padding(iced::Padding::new(0.0).right(20).bottom(2.0 + 4.0 * alpha))
+            ]
+            .into(),
+            None => window,
+        }
     }
 
     fn sidebar(&self) -> Element<'_, Msg> {
@@ -907,8 +1320,19 @@ impl Silverfish {
         } else {
             entry.name.clone()
         };
+        let label: Element<'_, Msg> = match &self.rename {
+            Some((path, typed)) if *path == entry.path => text_input("Name", typed)
+                .id(RENAME_ID)
+                .on_input(Msg::RenameChanged)
+                .on_submit(Msg::RenameSubmit)
+                .padding([3, 8])
+                .size(14)
+                .style(style::search)
+                .into(),
+            _ => faded(text(name).size(14).color(color), background),
+        };
         mouse_area(
-            container(faded(text(name).size(14).color(color), background))
+            container(label)
                 .padding([0, 10])
                 .height(ROW)
                 .width(Length::Fill)
@@ -1142,6 +1566,48 @@ fn format_date(time: std::time::SystemTime) -> String {
     date.strftime(format).to_string()
 }
 
+/// "1 item", "3 items".
+fn count_items(n: usize) -> String {
+    if n == 1 {
+        "1 item".into()
+    } else {
+        format!("{n} items")
+    }
+}
+
+/// Tells when something in `folder` changes on disk, a burst of changes
+/// (a copy of many files) as one.
+// `Subscription::run_with` hands over its data as `&PathBuf`.
+#[allow(clippy::ptr_arg)]
+fn watch_folder(folder: &PathBuf) -> impl iced::futures::Stream<Item = Msg> + use<> {
+    use iced::futures::{SinkExt, StreamExt};
+    let folder = folder.clone();
+    iced::stream::channel(1, async move |mut out| {
+        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if event.is_ok() {
+                let _ = tx.unbounded_send(());
+            }
+        });
+        let watching = watcher.and_then(|mut w| {
+            use notify::Watcher;
+            w.watch(&folder, notify::RecursiveMode::NonRecursive)
+                .map(|()| w)
+        });
+        // Without a watch, folders are still read again on focus.
+        let Ok(_watcher) = watching else {
+            return std::future::pending().await;
+        };
+        while rx.next().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            while rx.try_recv().is_ok() {}
+            if out.send(Msg::Changed).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
 /// Why a folder could not be read, for people.
 fn describe(error: &std::io::Error, is_bin: bool) -> String {
     use std::io::ErrorKind;
@@ -1193,6 +1659,13 @@ mod tests {
             preview: None,
             preview_wanted: None,
             filter_focused: false,
+            rename: None,
+            focus_rename: false,
+            delete_pending: None,
+            clipboard: None,
+            grab: None,
+            transfer: None,
+            select_next: None,
         };
         let _ = app.go(root.to_path_buf(), None);
         finish(&mut app);
@@ -1342,6 +1815,130 @@ mod tests {
         finish(&mut app);
         assert_eq!(app.folder, dir.path());
         assert_eq!(current(&app), "c.txt");
+    }
+
+    fn space(pressed: bool) -> keyboard::Event {
+        let physical =
+            keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+        if pressed {
+            keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Space),
+                modified_key: Key::Named(Named::Space),
+                physical_key: physical,
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: Some(" ".into()),
+                repeat: false,
+            }
+        } else {
+            keyboard::Event::KeyReleased {
+                key: Key::Named(Named::Space),
+                modified_key: Key::Named(Named::Space),
+                physical_key: physical,
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+            }
+        }
+    }
+
+    /// Waits up to two seconds for `done`, for work on other threads.
+    fn eventually(done: impl Fn() -> bool) -> bool {
+        (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            done()
+        })
+    }
+
+    #[test]
+    fn renaming_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        press(&mut app, "j");
+        press(&mut app, "j");
+        press(&mut app, "r");
+        assert_eq!(app.rename, Some((dir.path().join("c.txt"), "c.txt".into())));
+        // Keys type into the name now; they are not shortcuts.
+        let _ = app.key(space(true));
+        assert!(app.grab.is_none());
+        let _ = app.update(Msg::RenameChanged("b".into()));
+        let _ = app.update(Msg::RenameSubmit);
+        assert!(app.rename.is_some(), "b is taken: keep typing");
+        let _ = app.update(Msg::RenameChanged("z.txt".into()));
+        let _ = app.update(Msg::RenameSubmit);
+        finish(&mut app);
+        assert!(app.rename.is_none());
+        assert_eq!(current(&app), "z.txt");
+    }
+
+    #[test]
+    fn new_folders_start_with_their_name_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        press(&mut app, "n");
+        assert!(dir.path().join(ops::NEW_FOLDER).is_dir());
+        assert_eq!(current(&app), ops::NEW_FOLDER);
+        assert!(app.rename.is_some());
+    }
+
+    #[test]
+    fn delete_asks_and_any_other_key_takes_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        press(&mut app, "d");
+        assert_eq!(app.delete_pending, Some(vec![dir.path().join("a")]));
+        assert!(app.held().is_some());
+        press(&mut app, "j");
+        assert!(app.delete_pending.is_none());
+        assert!(dir.path().join("a").exists());
+    }
+
+    #[test]
+    fn holding_space_carries_items_to_another_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        // Select b and c.txt, pick them up, walk into a, let go.
+        press(&mut app, "j");
+        let _ = app.act(Action::Move {
+            step: 1,
+            extend: true,
+        });
+        let _ = app.key(space(true));
+        assert_eq!(app.grab.as_ref().map(|g| g.items.len()), Some(2));
+        press(&mut app, "k");
+        press(&mut app, "k");
+        press(&mut app, "l");
+        assert_eq!(app.folder, dir.path().join("a"));
+        let _ = app.key(space(false));
+        assert!(app.grab.is_none());
+        assert!(eventually(|| dir.path().join("a/c.txt").exists()));
+        assert!(eventually(|| dir.path().join("a/b").is_dir()));
+        assert!(!dir.path().join("c.txt").exists());
+    }
+
+    #[test]
+    fn letting_go_where_it_came_from_moves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        let _ = app.key(space(true));
+        press(&mut app, "j");
+        let _ = app.key(space(false));
+        assert!(app.transfer.is_none());
+        let _ = app.key(space(true));
+        press(&mut app, "l");
+        let _ = app.act(Action::Escape);
+        let _ = app.key(space(false));
+        assert!(app.transfer.is_none());
+    }
+
+    /// Moves a scratch file to the real bin: run by hand with --ignored.
+    #[test]
+    #[ignore]
+    fn the_bin_takes_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("silverfish bin check.txt");
+        std::fs::write(&path, "safe to delete").unwrap();
+        ops::to_bin(std::slice::from_ref(&path)).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]
