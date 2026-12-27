@@ -4,6 +4,7 @@
 //! items in the middle, a preview sheet on the right, and the selected
 //! item's path along the bottom.
 
+mod bin;
 mod config;
 mod fs;
 mod icons;
@@ -22,13 +23,14 @@ use iced::event;
 use iced::font::Weight;
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::{
-    Column, column, container, mouse_area, operation, row, scrollable, space, text, text_input,
+    Column, button, column, container, mouse_area, operation, row, scrollable, space, text,
+    text_input,
 };
 use iced::{Alignment, Color, Element, Length, Size, Subscription, Task, Theme, window};
 use moth_ui::list::{self, Scroll};
 use moth_ui::style;
 use moth_ui::toast::Toast;
-use moth_ui::widget::{faded, one_line};
+use moth_ui::widget::{faded, hint, one_line};
 
 use config::Config;
 use fs::{Entry, Kind};
@@ -91,6 +93,10 @@ enum Action {
     Delete,
     Copy,
     Paste,
+    /// In the bin: back where it came from.
+    PutBack,
+    /// The drive the folder is on.
+    Eject,
 }
 
 /// The action for a typed key. Matches what the key types, not the key
@@ -124,6 +130,8 @@ fn action_for(typed: Key<&str>, shift: bool) -> Option<Action> {
         Key::Character("d") => Action::Delete,
         Key::Character("y") => Action::Copy,
         Key::Character("p") => Action::Paste,
+        Key::Character("u") => Action::PutBack,
+        Key::Character("e") => Action::Eject,
         Key::Named(Named::Escape) => Action::Escape,
         Key::Character(digit) => match digit.parse::<usize>() {
             Ok(n @ 1..=9) => Action::Favourite(n - 1),
@@ -161,6 +169,23 @@ enum Msg {
     Transfer(TransferEvent),
     /// Something in the folder changed on disk.
     Changed,
+    /// A drive came or went.
+    DrivesChanged,
+    /// Items left the bin for these places, or not.
+    PutBack(Result<Vec<PathBuf>, String>),
+    /// A drive (by name) was ejected, or not.
+    Ejected(String, Result<(), String>),
+    /// A button did what its key does.
+    Act(Action),
+    /// The eject button of the drive at this path.
+    EjectDrive(PathBuf),
+}
+
+/// What a watch on the disk looks out for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Watched {
+    Folder,
+    Drives,
 }
 
 /// News from a copy or move running on its own thread.
@@ -245,6 +270,8 @@ struct Silverfish {
     /// The item to put the cursor on when the folder is next read: one
     /// just made, renamed or pasted.
     select_next: Option<PathBuf>,
+    /// In the bin: where its items came from, as far as is known.
+    origins: HashMap<PathBuf, PathBuf>,
 }
 
 impl Silverfish {
@@ -287,6 +314,7 @@ impl Silverfish {
             grab: None,
             transfer: None,
             select_next: None,
+            origins: HashMap::new(),
             locations: places::locations(&home),
             home,
             folder: PathBuf::new(),
@@ -390,6 +418,11 @@ impl Silverfish {
         // next one.
         let fallback = if same { self.cursor } else { 0 };
         self.entries_folder = self.folder.clone();
+        self.origins = if self.in_bin() {
+            bin::origins(&self.home)
+        } else {
+            HashMap::new()
+        };
         match result {
             Ok(entries) => {
                 self.entries = entries;
@@ -496,6 +529,29 @@ impl Silverfish {
                 .cloned()
                 .collect()
         }
+    }
+
+    /// Ejects `drive`, leaving it first if Silverfish is in it.
+    fn eject(&mut self, drive: Place) -> Task<Msg> {
+        let leave = if self.folder.starts_with(&drive.path) {
+            let home = self.home.clone();
+            self.go(home, None)
+        } else {
+            Task::none()
+        };
+        self.show(Toast::plain(format!("Ejecting {}", drive.name)));
+        let eject = Task::perform(
+            async move {
+                let path = drive.path.clone();
+                let result = tokio::task::spawn_blocking(move || places::eject(&path))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                (drive.name, result)
+            },
+            |(name, result)| Msg::Ejected(name, result),
+        );
+        // Leave first: a drive Silverfish is reading cannot go.
+        leave.chain(eject)
     }
 
     fn in_bin(&self) -> bool {
@@ -632,6 +688,13 @@ impl Silverfish {
             }
             Action::OpenDefault => match self.current().cloned() {
                 Some(entry) => self.hand_over(&entry, open::default_app),
+                // The bin needs Full Disk Access: o opens where it is given.
+                None if self.problem.is_some() && self.in_bin() => {
+                    if let Err(e) = open::full_disk_access_settings() {
+                        eprintln!("silverfish: opening settings: {e}");
+                    }
+                    Task::none()
+                }
                 None => Task::none(),
             },
             Action::Filter => {
@@ -690,6 +753,34 @@ impl Silverfish {
                 }
                 Task::none()
             }
+            Action::PutBack => {
+                if !self.in_bin() {
+                    return Task::none();
+                }
+                let targets = self.targets();
+                if targets.is_empty() {
+                    return Task::none();
+                }
+                let home = self.home.clone();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || bin::put_back(&targets, &home))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Msg::PutBack,
+                )
+            }
+            Action::Eject => {
+                let Some(drive) = places::containing(&self.locations, &self.folder)
+                    .filter(|p| p.removable())
+                    .cloned()
+                else {
+                    self.show(Toast::plain("This folder is not on a drive that ejects"));
+                    return Task::none();
+                };
+                self.eject(drive)
+            }
             Action::Rename => {
                 let Some(entry) = self.current() else {
                     return Task::none();
@@ -730,11 +821,14 @@ impl Silverfish {
                 }
                 self.delete_pending = None;
                 let count = targets.len();
+                let home = self.home.clone();
                 Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || ops::to_bin(&targets).map(|()| count))
-                            .await
-                            .unwrap_or_else(|e| Err(e.to_string()))
+                        tokio::task::spawn_blocking(move || {
+                            bin::to_bin(&targets, &home).map(|()| count)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
                     },
                     Msg::Binned,
                 )
@@ -974,6 +1068,7 @@ impl Silverfish {
                 if focused {
                     // Things may have changed while away.
                     self.preview_wanted = None;
+                    self.locations = places::locations(&self.home);
                     return self.load();
                 }
             }
@@ -1024,6 +1119,41 @@ impl Silverfish {
             Msg::Changed => {
                 self.preview_wanted = None;
                 return self.load();
+            }
+            Msg::DrivesChanged => self.locations = places::locations(&self.home),
+            Msg::PutBack(result) => {
+                match result {
+                    Ok(placed) => {
+                        self.selected.clear();
+                        let to = placed
+                            .first()
+                            .and_then(|p| p.parent())
+                            .map(folder_name)
+                            .unwrap_or_default();
+                        self.show(Toast::plain(match placed.len() {
+                            1 => format!("Put back in {to}"),
+                            n => format!("Put back {n} items"),
+                        }));
+                    }
+                    Err(e) => self.show(Toast::plain(e)),
+                }
+                return self.load();
+            }
+            Msg::Ejected(name, result) => {
+                self.locations = places::locations(&self.home);
+                match result {
+                    Ok(()) => self.show(Toast::plain(format!("{name} can be unplugged"))),
+                    Err(e) => {
+                        eprintln!("silverfish: eject {name}: {e}");
+                        self.show(Toast::plain(format!("Could not eject {name}: {e}")));
+                    }
+                }
+            }
+            Msg::Act(action) => return self.act(action),
+            Msg::EjectDrive(path) => {
+                if let Some(drive) = self.locations.iter().find(|p| p.path == path).cloned() {
+                    return self.eject(drive);
+                }
             }
             Msg::Previewed(path, made) => {
                 if self.preview_wanted.as_ref() == Some(&path) {
@@ -1095,7 +1225,8 @@ impl Silverfish {
                 _ => None,
             }),
             window::open_events().map(Msg::WindowOpened),
-            Subscription::run_with(self.folder.clone(), watch_folder),
+            Subscription::run_with((self.folder.clone(), Watched::Folder), watch),
+            Subscription::run_with((places::drives_folder(), Watched::Drives), watch),
         ])
     }
 
@@ -1140,10 +1271,23 @@ impl Silverfish {
                     .font(style::display(Weight::Bold))
                     .wrapping(text::Wrapping::None),
                 space::horizontal(),
+                tool(Icon::Filter, "Filter", "/", Action::Filter),
+                tool(Icon::NewFolder, "New folder", "n", Action::NewFolder),
+                tool(
+                    Icon::Hidden,
+                    if self.show_hidden {
+                        "Hide hidden items"
+                    } else {
+                        "Show hidden items"
+                    },
+                    ".",
+                    Action::ToggleHidden,
+                ),
             ]
+            .spacing(4)
             .height(moth_ui::TOP_BAR)
             .align_y(Alignment::Center)
-            .padding(iced::Padding::new(0.0).left(EDGE)),
+            .padding(iced::Padding::new(0.0).left(EDGE).right(4)),
         )
         .on_press(Msg::DragWindow);
 
@@ -1212,8 +1356,17 @@ impl Silverfish {
             .padding(iced::Padding::new(0.0).left(EDGE).top(8).bottom(4))
         };
         let mut sidebar = Column::new().push(section("Favourites"));
-        for p in &self.favourites {
-            sidebar = sidebar.push(self.place(p, here == Some(p)));
+        for (i, p) in self.favourites.iter().enumerate() {
+            let place = self.place(p, here == Some(p));
+            sidebar = sidebar.push(match KEYS.get(i) {
+                Some(key) => hint(
+                    place,
+                    "Go here",
+                    Some(key),
+                    iced::widget::tooltip::Position::Right,
+                ),
+                None => place,
+            });
         }
         sidebar = sidebar.push(space().height(10)).push(section("Locations"));
         for p in &self.locations {
@@ -1233,13 +1386,24 @@ impl Silverfish {
         } else {
             style::muted()
         };
-        let content = row![
+        let mut content = row![
             Icon::of_place(place.kind).view(16.0, color),
             one_line(text(&place.name).size(14).color(color)),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
-        .padding([0.0, EDGE - 6.0]);
+        .padding(iced::Padding::new(0.0).left(EDGE - 6.0).right(2));
+        if place.removable() {
+            content = content.push(hint(
+                button(Icon::Eject.view(14.0, style::muted()))
+                    .on_press(Msg::EjectDrive(place.path.clone()))
+                    .padding(4)
+                    .style(style::ghost),
+                "Eject",
+                Some("e"),
+                iced::widget::tooltip::Position::Right,
+            ));
+        }
         mouse_area(
             container(content)
                 .height(PLACE_ROW)
@@ -1395,11 +1559,14 @@ impl Silverfish {
             ]
         };
         facts = facts.push(fact("Kind", kind_name(entry)));
+        if let Some(origin) = self.origins.get(&entry.path).and_then(|o| o.parent()) {
+            facts = facts.push(fact("From", origin.to_string_lossy().into_owned()));
+        }
         if let Some(Preview::Folder(Ok((_, count)))) = made {
             facts = facts.push(fact(
                 "Items",
                 match count {
-                    0 => "None".into(),
+                    0 => "Empty".into(),
                     1 => "1 item".into(),
                     n => format!("{n} items"),
                 },
@@ -1566,6 +1733,27 @@ fn format_date(time: std::time::SystemTime) -> String {
     date.strftime(format).to_string()
 }
 
+/// The keys of the favourites, in order.
+const KEYS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+/// A quiet icon button in the top bar, with its key on a long hover.
+fn tool<'a>(
+    icon: Icon,
+    label: &'static str,
+    key: &'static str,
+    action: Action,
+) -> Element<'a, Msg> {
+    hint(
+        button(icon.view(18.0, style::muted()))
+            .on_press(Msg::Act(action))
+            .padding(6)
+            .style(style::ghost),
+        label,
+        Some(key),
+        iced::widget::tooltip::Position::Bottom,
+    )
+}
+
 /// "1 item", "3 items".
 fn count_items(n: usize) -> String {
     if n == 1 {
@@ -1575,13 +1763,15 @@ fn count_items(n: usize) -> String {
     }
 }
 
-/// Tells when something in `folder` changes on disk, a burst of changes
+/// Tells when something in a folder changes on disk, a burst of changes
 /// (a copy of many files) as one.
-// `Subscription::run_with` hands over its data as `&PathBuf`.
-#[allow(clippy::ptr_arg)]
-fn watch_folder(folder: &PathBuf) -> impl iced::futures::Stream<Item = Msg> + use<> {
+fn watch(watched: &(PathBuf, Watched)) -> impl iced::futures::Stream<Item = Msg> + use<> {
     use iced::futures::{SinkExt, StreamExt};
-    let folder = folder.clone();
+    let (folder, kind) = watched.clone();
+    let news = move || match kind {
+        Watched::Folder => Msg::Changed,
+        Watched::Drives => Msg::DrivesChanged,
+    };
     iced::stream::channel(1, async move |mut out| {
         let (tx, mut rx) = iced::futures::channel::mpsc::unbounded();
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -1601,7 +1791,7 @@ fn watch_folder(folder: &PathBuf) -> impl iced::futures::Stream<Item = Msg> + us
         while rx.next().await.is_some() {
             tokio::time::sleep(Duration::from_millis(150)).await;
             while rx.try_recv().is_ok() {}
-            if out.send(Msg::Changed).await.is_err() {
+            if out.send(news()).await.is_err() {
                 return;
             }
         }
@@ -1613,7 +1803,7 @@ fn describe(error: &std::io::Error, is_bin: bool) -> String {
     use std::io::ErrorKind;
     match error.kind() {
         ErrorKind::PermissionDenied if is_bin && cfg!(target_os = "macos") => {
-            "Showing the bin needs Full Disk Access: System Settings, Privacy & Security, Full Disk Access, then add Silverfish.".into()
+            "Showing the bin needs Full Disk Access for Silverfish. o opens the settings: turn Silverfish on there, then come back.".into()
         }
         ErrorKind::PermissionDenied => "You have no permission to open this folder".into(),
         ErrorKind::NotFound => "This folder is gone".into(),
@@ -1666,6 +1856,7 @@ mod tests {
             grab: None,
             transfer: None,
             select_next: None,
+            origins: HashMap::new(),
         };
         let _ = app.go(root.to_path_buf(), None);
         finish(&mut app);
@@ -1937,7 +2128,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("silverfish bin check.txt");
         std::fs::write(&path, "safe to delete").unwrap();
-        ops::to_bin(std::slice::from_ref(&path)).unwrap();
+        bin::to_bin(std::slice::from_ref(&path), dir.path()).unwrap();
         assert!(!path.exists());
     }
 

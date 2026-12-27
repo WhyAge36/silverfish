@@ -156,6 +156,53 @@ fn drives() -> Vec<Place> {
     drives
 }
 
+impl Place {
+    /// A drive that can be ejected: any but the startup disk.
+    pub fn removable(&self) -> bool {
+        self.kind == PlaceKind::Drive && self.path != Path::new("/")
+    }
+}
+
+/// The folder drives appear in when mounted, to watch.
+pub fn drives_folder() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from("/Volumes")
+    } else {
+        Path::new("/run/media").join(std::env::var("USER").unwrap_or_default())
+    }
+}
+
+/// Ejects the drive at `path` (unmounts it, and powers it off where the
+/// system can). Blocking.
+pub fn eject(path: &Path) -> Result<(), String> {
+    let run = |program: &str, args: &[&std::ffi::OsStr]| {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("{program}: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let said = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            Err(if said.is_empty() {
+                format!("{program} failed")
+            } else {
+                said
+            })
+        }
+    };
+    if cfg!(target_os = "macos") {
+        run("diskutil", &["eject".as_ref(), path.as_os_str()])
+    } else {
+        run(
+            "gio",
+            &["mount".as_ref(), "--eject".as_ref(), path.as_os_str()],
+        )
+        .or_else(|_| run("umount", &[path.as_os_str()]))
+    }
+}
+
 /// The place `folder` is in: the one with the longest path that contains
 /// it, so `~/Documents/Example` belongs to Documents, not home.
 pub fn containing<'a>(

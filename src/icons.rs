@@ -13,6 +13,10 @@ pub enum Icon {
     Bin,
     File,
     Silverfish,
+    Eject,
+    Filter,
+    NewFolder,
+    Hidden,
 }
 
 impl Icon {
@@ -24,6 +28,10 @@ impl Icon {
             Icon::Bin => include_bytes!("icons/bin.svg"),
             Icon::File => include_bytes!("icons/file.svg"),
             Icon::Silverfish => include_bytes!("icons/silverfish.svg"),
+            Icon::Eject => include_bytes!("icons/eject.svg"),
+            Icon::Filter => include_bytes!("icons/filter.svg"),
+            Icon::NewFolder => include_bytes!("icons/new-folder.svg"),
+            Icon::Hidden => include_bytes!("icons/hidden.svg"),
         }
     }
 

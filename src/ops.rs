@@ -73,23 +73,6 @@ pub fn new_folder(dir: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Moves `paths` to the system's bin.
-pub fn to_bin(paths: &[PathBuf]) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        use trash::macos::{DeleteMethod, TrashContextExtMacos};
-        // Through the file manager API rather than Finder: no prompt to let
-        // Silverfish control Finder, and no sound.
-        let mut bin = trash::TrashContext::default();
-        bin.set_delete_method(DeleteMethod::NsFileManager);
-        bin.delete_all(paths).map_err(|e| e.to_string())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        trash::delete_all(paths).map_err(|e| e.to_string())
-    }
-}
-
 /// How far a copy or move is, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Progress {

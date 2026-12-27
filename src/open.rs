@@ -14,6 +14,14 @@ pub fn default_app(path: &Path) -> io::Result<()> {
     spawn(Command::new(program).arg(path))
 }
 
+/// Opens the settings where Full Disk Access is given (macOS).
+pub fn full_disk_access_settings() -> io::Result<()> {
+    spawn(
+        Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"),
+    )
+}
+
 /// How Silverfish takes a quick look at a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Peeker {
