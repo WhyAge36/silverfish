@@ -35,6 +35,80 @@ pub enum Preview {
     Nothing,
 }
 
+/// What the preview of an item will most likely be, known at once from
+/// its name: the pane is laid out for it while the preview is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    Folder,
+    Picture,
+    Text,
+    /// Nothing to show beyond the facts.
+    Nothing,
+}
+
+pub fn expect(entry: &Entry) -> Expect {
+    match entry.kind {
+        Kind::Folder => Expect::Folder,
+        Kind::Broken => Expect::Nothing,
+        Kind::File => {
+            let ext = extension(&entry.path);
+            if ext == "svg" || is_image(&ext) || is_document(&ext) {
+                Expect::Picture
+            } else if is_binary(&ext) {
+                Expect::Nothing
+            } else {
+                Expect::Text
+            }
+        }
+    }
+}
+
+/// Kinds of files that are never text, to not expect it of them.
+fn is_binary(ext: &str) -> bool {
+    matches!(
+        ext,
+        "zip"
+            | "gz"
+            | "tgz"
+            | "xz"
+            | "bz2"
+            | "zst"
+            | "7z"
+            | "rar"
+            | "tar"
+            | "dmg"
+            | "iso"
+            | "img"
+            | "pkg"
+            | "app"
+            | "exe"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "a"
+            | "o"
+            | "wasm"
+            | "class"
+            | "jar"
+            | "bin"
+            | "dat"
+            | "db"
+            | "sqlite"
+            | "mp3"
+            | "m4a"
+            | "wav"
+            | "flac"
+            | "ogg"
+            | "aac"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "woff2"
+            | "ico"
+            | "icns"
+    )
+}
+
 /// The preview for `entry`. Blocking: run it off the main thread.
 /// `still_wanted` lets slow previews give up when the cursor has moved on.
 pub fn make(entry: &Entry, show_hidden: bool, still_wanted: impl Fn() -> bool) -> Preview {

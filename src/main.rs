@@ -47,6 +47,12 @@ const PLACE_ROW: f32 = 28.0;
 const EDGE: f32 = 14.0;
 /// Height of the path bar.
 const PATH_BAR: f32 = 30.0;
+/// Space between the list and the preview; a divider sits in the middle.
+const GAP: f32 = 13.0;
+/// How long entering or leaving a folder slides for.
+const SLIDE: Duration = Duration::from_millis(190);
+/// How long a preview takes to fade in.
+const FADE_IN: Duration = Duration::from_millis(160);
 const LIST_ID: &str = "list";
 const FILTER_ID: &str = "filter";
 const PATH_ID: &str = "path";
@@ -279,6 +285,13 @@ struct Silverfish {
     origins: HashMap<PathBuf, PathBuf>,
     /// How many previews were asked for; the latest is the one wanted.
     previews: Arc<std::sync::atomic::AtomicU64>,
+    /// When the shown preview arrived, to fade it in.
+    previewed_at: Instant,
+    /// The list sliding in after entering (1) or leaving (-1) a folder,
+    /// and since when.
+    slide: Option<(f32, Instant)>,
+    /// The slide to start once the folder being read arrives.
+    slide_next: Option<f32>,
 }
 
 impl Silverfish {
@@ -324,6 +337,9 @@ impl Silverfish {
             select_next: None,
             origins: HashMap::new(),
             previews: Arc::default(),
+            previewed_at: Instant::now(),
+            slide: None,
+            slide_next: None,
             locations: places::locations(&home),
             home,
             folder: PathBuf::new(),
@@ -426,6 +442,10 @@ impl Silverfish {
         // An item that went away leaves the cursor where it was, on the
         // next one.
         let fallback = if same { self.cursor } else { 0 };
+        let slide = self.slide_next.take();
+        if !same && let Some(direction) = slide {
+            self.slide = Some((direction, Instant::now()));
+        }
         self.entries_folder = self.folder.clone();
         self.origins = if self.in_bin() {
             bin::origins(&self.home)
@@ -675,6 +695,7 @@ impl Silverfish {
             Action::Up => match self.folder.parent() {
                 Some(parent) => {
                     let came_from = self.folder.clone();
+                    self.slide_next = Some(-1.0);
                     self.go(parent.to_path_buf(), Some(came_from))
                 }
                 None => Task::none(),
@@ -684,7 +705,10 @@ impl Silverfish {
                     return Task::none();
                 };
                 match entry.kind {
-                    Kind::Folder => self.go(entry.path, None),
+                    Kind::Folder => {
+                        self.slide_next = Some(1.0);
+                        self.go(entry.path, None)
+                    }
                     Kind::File => {
                         let peeker = self.peeker.clone();
                         self.hand_over(&entry, |path| peeker.peek(path))
@@ -1191,11 +1215,22 @@ impl Silverfish {
             }
             Msg::Previewed(path, made) => {
                 if self.preview_wanted.as_ref() == Some(&path) {
+                    // The same item's preview made again (after a change on
+                    // disk) does not fade in again.
+                    if self.preview.as_ref().map(|(p, _)| p) != Some(&path) {
+                        self.previewed_at = Instant::now();
+                    }
                     self.preview = Some((path, *made));
                 }
             }
             Msg::Frame(now) => {
                 self.now = now;
+                if self
+                    .slide
+                    .is_some_and(|(_, since)| now.saturating_duration_since(since) >= SLIDE)
+                {
+                    self.slide = None;
+                }
                 if let Some((toast, since)) = &self.toast
                     && now.saturating_duration_since(*since) >= toast.duration()
                 {
@@ -1223,7 +1258,7 @@ impl Silverfish {
     }
 
     fn subscription(&self) -> Subscription<Msg> {
-        let frames = if self.toast.is_some() {
+        let frames = if self.toast.is_some() || self.animating() {
             window::frames().map(Msg::Frame)
         } else {
             Subscription::none()
@@ -1262,6 +1297,21 @@ impl Silverfish {
             Subscription::run_with((self.folder.clone(), Watched::Folder), watch),
             Subscription::run_with((places::drives_folder(), Watched::Drives), watch),
         ])
+    }
+
+    /// Whether something is moving, and needs frames drawn.
+    fn animating(&self) -> bool {
+        let now = Instant::now();
+        self.slide.is_some() || now.saturating_duration_since(self.previewed_at) < FADE_IN
+    }
+
+    /// How far along `duration` it is since `since`, eased.
+    fn progress(&self, since: Instant, duration: Duration) -> f32 {
+        let elapsed = self
+            .now
+            .max(Instant::now())
+            .saturating_duration_since(since);
+        moth_ui::slide::ease_out(elapsed.as_secs_f32() / duration.as_secs_f32())
     }
 
     /// The pill for what is under way, if anything.
@@ -1341,15 +1391,40 @@ impl Silverfish {
             (None, None) => None,
         };
 
+        // The list and the preview are as wide as each other: entering a
+        // folder moves its preview into the list's place, one column over.
+        let columns = row![
+            container(self.list())
+                .width(Length::Fill)
+                .height(Length::Fill),
+            container(preview).width(Length::Fill).height(Length::Fill),
+        ]
+        .spacing(GAP);
+        let columns: Element<'_, Msg> = match self.slide {
+            Some((direction, since)) => {
+                let left = 1.0 - self.progress(since, SLIDE);
+                moth_ui::slide::slide(columns, move |bounds| {
+                    iced::Vector::new(direction * left * (bounds.width + GAP) / 2.0, 0.0)
+                })
+                .into()
+            }
+            None => columns.into(),
+        };
+        // Between a folder and its preview's folder, a divider.
+        let columns: Element<'_, Msg> =
+            if self.current().is_some_and(Entry::is_folder) && self.selected.len() <= 1 {
+                iced::widget::stack![
+                    columns,
+                    row![space::horizontal(), divider(), space::horizontal()].height(Length::Fill),
+                ]
+                .into()
+            } else {
+                columns
+            };
         let body = row![
             container(self.sidebar()).width(SIDEBAR_WIDTH),
-            container(self.list())
-                .width(Length::FillPortion(4))
-                .height(Length::Fill),
-            container(preview)
-                .width(Length::FillPortion(5))
-                .height(Length::Fill)
-                .padding(iced::Padding::new(0.0).left(10)),
+            divider(),
+            columns,
         ]
         .spacing(6)
         .height(Length::Fill);
@@ -1512,11 +1587,7 @@ impl Silverfish {
             _ if entry.hidden => style::muted(),
             _ => style::text_color(),
         };
-        let name = if entry.is_folder() {
-            format!("{}/", entry.name)
-        } else {
-            entry.name.clone()
-        };
+        let name = display_name(entry);
         let label: Element<'_, Msg> = match &self.rename {
             Some((path, typed)) if *path == entry.path => text_input("Name", typed)
                 .id(RENAME_ID)
@@ -1528,82 +1599,155 @@ impl Silverfish {
                 .into(),
             _ => faded(text(name).size(14).color(color), background),
         };
-        mouse_area(
-            container(label)
-                .padding([0, 10])
-                .height(ROW)
-                .width(Length::Fill)
-                .align_y(Alignment::Center)
-                .style(move |_theme: &Theme| container::Style {
-                    background: Some(background.into()),
-                    border: iced::Border::default().rounded(8),
-                    ..container::Style::default()
-                }),
-        )
-        .on_press(Msg::Click(i))
-        .on_double_click(Msg::DoubleClick(i))
-        .into()
+        mouse_area(row_box(label, background))
+            .on_press(Msg::Click(i))
+            .on_double_click(Msg::DoubleClick(i))
+            .into()
     }
 
     fn preview(&self) -> Element<'_, Msg> {
-        let sheet = |content: Element<'static, Msg>| -> Element<'static, Msg> {
-            container(content)
-                .padding(28)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(style::pane)
+        let quiet = |message: String| -> Element<'_, Msg> {
+            container(text(message).size(13).color(style::muted()))
+                .padding(iced::Padding::new(8.0).left(10))
                 .into()
         };
         let Some(entry) = self.current() else {
-            return sheet(
-                container(Icon::Silverfish.view(
-                    72.0,
-                    Color {
-                        a: 0.35,
-                        ..style::faint()
-                    },
-                ))
-                .center(Length::Fill)
-                .into(),
-            );
+            return container(Icon::Silverfish.view(
+                72.0,
+                Color {
+                    a: 0.35,
+                    ..style::faint()
+                },
+            ))
+            .center(Length::Fill)
+            .into();
         };
         if self.selected.len() > 1 {
             let count = self.selected.len();
-            return sheet(
-                container(
-                    text(format!("{count} items selected"))
-                        .size(16)
-                        .color(style::muted()),
-                )
-                .center(Length::Fill)
-                .into(),
-            );
+            return container(
+                text(format!("{count} items selected"))
+                    .size(16)
+                    .color(style::muted()),
+            )
+            .center(Length::Fill)
+            .into();
         }
         let made = self
             .preview
             .as_ref()
             .filter(|(path, _)| *path == entry.path)
             .map(|(_, made)| made);
-        let mut facts = Column::new().spacing(6);
+        // A folder shows as the list it will be once entered, with the item
+        // that will be under the cursor marked.
+        if entry.is_folder() {
+            return match made {
+                Some(Preview::Folder(Ok((items, _)))) if items.is_empty() => {
+                    quiet("Empty folder".into())
+                }
+                Some(Preview::Folder(Ok((items, _)))) => {
+                    let landing = self
+                        .remembered
+                        .get(&entry.path)
+                        .and_then(|p| items.iter().position(|item| item.path == *p))
+                        .unwrap_or(0);
+                    let palette = style::palette();
+                    let rows = items.iter().enumerate().map(|(i, item)| {
+                        let background = if i == landing {
+                            style::mix(palette.window, palette.selected, 0.4)
+                        } else {
+                            palette.window
+                        };
+                        let color = if item.hidden {
+                            style::muted()
+                        } else {
+                            style::text_color()
+                        };
+                        row_box(
+                            faded(text(display_name(item)).size(14).color(color), background),
+                            background,
+                        )
+                    });
+                    container(Column::with_children(rows))
+                        .height(Length::Fill)
+                        .clip(true)
+                        .into()
+                }
+                Some(Preview::Folder(Err(problem))) => quiet(problem.clone()),
+                // Still being read: empty, as the list will be.
+                _ => space().into(),
+            };
+        }
+
+        let fade = made.map_or(0.0, |_| self.progress(self.previewed_at, FADE_IN));
+        let expect = preview::expect(entry);
+        let icon = || -> Element<'static, Msg> {
+            container(Icon::File.view(48.0, style::faint()))
+                .center(Length::Fill)
+                .into()
+        };
+        let shown: Element<'_, Msg> = match made {
+            Some(Preview::Image(handle)) => container(
+                iced::widget::image(handle.clone())
+                    .content_fit(iced::ContentFit::Contain)
+                    .border_radius(8)
+                    .opacity(fade),
+            )
+            .center(Length::Fill)
+            .into(),
+            Some(Preview::Svg(handle)) => container(
+                iced::widget::svg(handle.clone())
+                    .content_fit(iced::ContentFit::Contain)
+                    .opacity(fade),
+            )
+            .center(Length::Fill)
+            .into(),
+            Some(Preview::Text { text: body, cut }) => {
+                let mut body = column![
+                    text(body.as_str())
+                        .size(12)
+                        .font(iced::Font::MONOSPACE)
+                        .color(Color {
+                            a: fade,
+                            ..style::muted()
+                        })
+                        .wrapping(text::Wrapping::None)
+                ];
+                if *cut {
+                    body = body.push(text("...").size(12).color(style::faint()));
+                }
+                container(body)
+                    .padding(8)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .clip(true)
+                    .into()
+            }
+            Some(Preview::Nothing | Preview::Folder(_)) => icon(),
+            // Not made yet: the frame it will fill, empty.
+            None if expect == preview::Expect::Nothing => icon(),
+            None => space().into(),
+        };
+        column![
+            container(shown).width(Length::Fill).height(Length::Fill),
+            self.about(entry),
+        ]
+        .spacing(10)
+        .into()
+    }
+
+    /// The card under a file's preview: its name and facts.
+    /// The same whatever the preview, so the frame above keeps its size.
+    fn about(&self, entry: &Entry) -> Element<'_, Msg> {
         let fact = |label: &str, value: String| {
             row![
-                container(text(label.to_owned()).size(13).color(style::muted())).width(90),
-                text(value).size(13).color(style::text_color()),
+                container(text(label.to_owned()).size(12).color(style::muted())).width(80),
+                text(value).size(12).color(style::text_color()),
             ]
         };
+        let mut facts = Column::new().spacing(4);
         facts = facts.push(fact("Kind", kind_name(entry)));
         if let Some(origin) = self.origins.get(&entry.path).and_then(|o| o.parent()) {
             facts = facts.push(fact("From", origin.to_string_lossy().into_owned()));
-        }
-        if let Some(Preview::Folder(Ok((_, count)))) = made {
-            facts = facts.push(fact(
-                "Items",
-                match count {
-                    0 => "Empty".into(),
-                    1 => "1 item".into(),
-                    n => format!("{n} items"),
-                },
-            ));
         }
         if entry.kind == Kind::File {
             facts = facts.push(fact("Size", fs::format_size(entry.size)));
@@ -1611,85 +1755,25 @@ impl Silverfish {
         if let Some(modified) = entry.modified {
             facts = facts.push(fact("Modified", format_date(modified)));
         }
-        let name = text(entry.name.clone())
-            .size(20)
-            .font(style::display(Weight::Semibold));
-        let about = column![name, facts].spacing(12);
-
-        let content: Element<'static, Msg> = match made {
-            // Pictures on top, as large as fits, the facts below.
-            Some(Preview::Image(handle)) => column![
-                container(
-                    iced::widget::image(handle.clone())
-                        .content_fit(iced::ContentFit::ScaleDown)
-                        .border_radius(8)
-                )
-                .center(Length::Fill),
-                about,
+        container(
+            column![
+                one_line(
+                    text(entry.name.clone())
+                        .size(17)
+                        .font(style::display(Weight::Semibold))
+                ),
+                facts
             ]
-            .spacing(20)
-            .into(),
-            Some(Preview::Svg(handle)) => column![
-                container(
-                    iced::widget::svg(handle.clone()).content_fit(iced::ContentFit::ScaleDown)
-                )
-                .center(Length::Fill),
-                about,
-            ]
-            .spacing(20)
-            .into(),
-            // Words and lists below the facts, cut off at the sheet's end.
-            Some(Preview::Text { text: body, cut }) => {
-                let mut body = column![
-                    text(body.clone())
-                        .size(12)
-                        .font(iced::Font::MONOSPACE)
-                        .color(style::muted())
-                        .wrapping(text::Wrapping::None)
-                ];
-                if *cut {
-                    body = body.push(text("...").size(12).color(style::faint()));
-                }
-                column![about, container(body).height(Length::Fill).clip(true),]
-                    .spacing(20)
-                    .into()
-            }
-            Some(Preview::Folder(Ok((items, _)))) => {
-                let names = Column::with_children(items.iter().map(|item| {
-                    let color = if item.hidden {
-                        style::faint()
-                    } else {
-                        style::muted()
-                    };
-                    let name = if item.is_folder() {
-                        format!("{}/", item.name)
-                    } else {
-                        item.name.clone()
-                    };
-                    one_line(text(name).size(13).color(color))
-                }))
-                .spacing(6);
-                column![about, container(names).height(Length::Fill).clip(true),]
-                    .spacing(20)
-                    .into()
-            }
-            Some(Preview::Folder(Err(problem))) => {
-                column![about, text(problem.clone()).size(13).color(style::muted()),]
-                    .spacing(20)
-                    .into()
-            }
-            Some(Preview::Nothing) | None => {
-                let icon = if entry.is_folder() {
-                    Icon::Folder
-                } else {
-                    Icon::File
-                };
-                column![Icon::view(icon, 40.0, style::muted()), about]
-                    .spacing(16)
-                    .into()
-            }
-        };
-        sheet(content)
+            .spacing(8),
+        )
+        .padding([12, 16])
+        .width(Length::Fill)
+        .style(|_theme: &Theme| container::Style {
+            background: Some(style::palette().pane.into()),
+            border: iced::Border::default().rounded(10),
+            ..container::Style::default()
+        })
+        .into()
     }
 
     fn path_bar(&self) -> Element<'_, Msg> {
@@ -1721,6 +1805,38 @@ impl Silverfish {
             .padding([0.0, EDGE])
             .into()
     }
+}
+
+/// A row of the list (or of a folder's preview, which looks the same).
+fn row_box<'a>(content: impl Into<Element<'a, Msg>>, background: Color) -> Element<'a, Msg> {
+    container(content)
+        .padding([0, 10])
+        .height(ROW)
+        .width(Length::Fill)
+        .align_y(Alignment::Center)
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(background.into()),
+            border: iced::Border::default().rounded(8),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// An item's name as listed: folders end in `/`.
+fn display_name(entry: &Entry) -> String {
+    if entry.is_folder() {
+        format!("{}/", entry.name)
+    } else {
+        entry.name.clone()
+    }
+}
+
+/// A thin upright line between columns.
+fn divider<'a>() -> Element<'a, Msg> {
+    container(iced::widget::rule::vertical(1).style(style::divider))
+        .padding([4, 0])
+        .height(Length::Fill)
+        .into()
 }
 
 /// A folder's name for the title: its last part, or `/` for the root.
@@ -1892,6 +2008,9 @@ mod tests {
             select_next: None,
             origins: HashMap::new(),
             previews: Arc::default(),
+            previewed_at: Instant::now(),
+            slide: None,
+            slide_next: None,
         };
         let _ = app.go(root.to_path_buf(), None);
         finish(&mut app);
