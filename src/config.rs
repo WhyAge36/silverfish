@@ -111,6 +111,16 @@ mod tests {
         assert!(!config.show_hidden);
         assert!(Config::parse("[theme]\naccent = \"blue\"\n").is_err());
         assert!(Config::parse("favorites = []\n").is_err());
+        // What the home-manager module writes.
+        let written = Config::parse(
+            "details = [\"size\", \"modified\"]\neditor = \"nvim\"\n\
+             favourites = [\"~\"]\nshow_hidden = false\n\n\
+             [syntax]\nkeyword = \"#c678dd\"\n\n[theme]\n",
+        )
+        .unwrap();
+        assert_eq!(written.details.len(), 2);
+        assert_eq!(written.syntax.keyword.as_deref(), Some("#c678dd"));
+        assert!(Config::parse("[syntax]\ntype = \"purple\"\n").is_err());
         assert_eq!(
             Config::parse("").unwrap().favourites,
             crate::places::default_favourites()

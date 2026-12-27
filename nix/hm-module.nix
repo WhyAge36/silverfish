@@ -19,12 +19,27 @@ let
     "accent"
     "error"
   ];
+  hues = [
+    "keyword"
+    "function"
+    "string"
+    "type"
+    "constant"
+    "comment"
+  ];
+  colour = lib.types.nullOr (lib.types.strMatching "#?[0-9a-fA-F]{6}");
   # TOML has no null, so unset values are left out.
   settings = {
     inherit (cfg) favourites;
     show_hidden = cfg.showHidden;
+    inherit (cfg) details;
     theme = lib.filterAttrs (_: v: v != null) cfg.theme;
+    syntax = lib.filterAttrs (_: v: v != null) cfg.syntax;
   }
+  // lib.optionalAttrs (cfg.editor != null) {
+    editor = if lib.isDerivation cfg.editor then lib.getExe cfg.editor else cfg.editor;
+  }
+  // lib.optionalAttrs (cfg.terminal != null) { inherit (cfg) terminal; }
   // lib.optionalAttrs (cfg.peek != null) {
     peek = if lib.isDerivation cfg.peek then lib.getExe' cfg.peek "peek" else cfg.peek;
   };
@@ -81,7 +96,7 @@ in
         options = lib.genAttrs colours (
           name:
           lib.mkOption {
-            type = lib.types.nullOr (lib.types.strMatching "#?[0-9a-fA-F]{6}");
+            type = colour;
             default = null;
             example = "#3ec6ff";
             description = "The ${name} colour, as #rrggbb. Unset keeps the default.";
@@ -92,6 +107,70 @@ in
       default = lib.attrByPath [ "programs" "moth" "theme" ] { } config;
       defaultText = lib.literalExpression "config.programs.moth.theme";
       description = "Silverfish's colours; by default the same as Moth's.";
+    };
+
+    details = lib.mkOption {
+      type = lib.types.listOf (
+        lib.types.enum [
+          "kind"
+          "size"
+          "modified"
+          "created"
+          "permissions"
+        ]
+      );
+      default = [ ];
+      example = [
+        "size"
+        "modified"
+      ];
+      description = ''
+        The columns shown beside each name at startup. `i` opens a panel
+        where each one has its own letter, to turn it on or off.
+      '';
+    };
+
+    editor = lib.mkOption {
+      type = lib.types.nullOr (lib.types.either lib.types.package lib.types.str);
+      default = null;
+      example = lib.literalExpression "pkgs.neovim";
+      description = ''
+        What `e` opens text files and folders in: a package, a path or a
+        name. Unset, `nvim`.
+      '';
+    };
+
+    terminal = lib.mkOption {
+      type = lib.types.nullOr (lib.types.listOf lib.types.str);
+      default = null;
+      example = [
+        "ghostty"
+        "-e"
+      ];
+      description = ''
+        The terminal the editor runs in; the editor and the file go after
+        these words. Unset, a new Ghostty window (`open -na Ghostty --args -e`
+        on macOS). `[ ]` for an editor with its own window.
+      '';
+    };
+
+    syntax = lib.mkOption {
+      type = lib.types.submodule {
+        options = lib.genAttrs hues (
+          name:
+          lib.mkOption {
+            type = colour;
+            default = null;
+            example = "#c678dd";
+            description = "The colour of ${name}s in code previews, as #rrggbb.";
+          }
+        );
+      };
+      default = { };
+      description = ''
+        Colours for code in the preview. Unset ones keep the defaults (One
+        Dark's); comments follow the theme's faint colour.
+      '';
     };
 
     defaultFileManager = lib.mkOption {
