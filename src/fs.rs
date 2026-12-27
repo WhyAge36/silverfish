@@ -25,6 +25,9 @@ pub struct Entry {
     pub hidden: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    /// Unix permission bits (`0o755`).
+    pub mode: u32,
 }
 
 impl Entry {
@@ -54,6 +57,11 @@ impl Entry {
             hidden: name.starts_with('.') || marked_hidden(&own),
             size: if kind == Kind::File { meta.len() } else { 0 },
             modified: meta.modified().ok(),
+            created: meta.created().ok(),
+            mode: {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o7777
+            },
             name,
             path,
             kind,

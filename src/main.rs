@@ -6,6 +6,7 @@
 
 mod bin;
 mod config;
+mod details;
 mod fs;
 mod highlight;
 mod icons;
@@ -106,6 +107,8 @@ enum Action {
     Eject,
     /// A text file or a folder, in the editor.
     Edit,
+    /// The panel of columns to show beside names.
+    Details,
 }
 
 /// The action for a typed key. Matches what the key types, not the key
@@ -142,6 +145,7 @@ fn action_for(typed: Key<&str>, shift: bool) -> Option<Action> {
         Key::Character("u") => Action::PutBack,
         Key::Character("e") => Action::Edit,
         Key::Character("E") => Action::Eject,
+        Key::Character("i") => Action::Details,
         Key::Named(Named::Escape) => Action::Escape,
         Key::Character(digit) => match digit.parse::<usize>() {
             Ok(n @ 1..=9) => Action::Favourite(n - 1),
@@ -301,6 +305,10 @@ struct Silverfish {
     slide: Option<(f32, Instant)>,
     /// The slide to start once the folder being read arrives.
     slide_next: Option<f32>,
+    /// The columns shown beside names, in list order.
+    details: Vec<details::Column>,
+    /// Whether the panel to pick them is open.
+    details_open: bool,
 }
 
 impl Silverfish {
@@ -351,6 +359,12 @@ impl Silverfish {
             previewed_at: Instant::now(),
             slide: None,
             slide_next: None,
+            details: {
+                let mut columns = config.details.clone();
+                details::tidy(&mut columns);
+                columns
+            },
+            details_open: false,
             locations: places::locations(&home),
             home,
             folder: PathBuf::new(),
@@ -825,6 +839,10 @@ impl Silverfish {
                 };
                 self.eject(drive)
             }
+            Action::Details => {
+                self.details_open = !self.details_open;
+                Task::none()
+            }
             Action::Edit => {
                 let Some(entry) = self.current().cloned() else {
                     return Task::none();
@@ -992,6 +1010,24 @@ impl Silverfish {
                 }
                 if modifiers.command() || modifiers.control() {
                     return Task::none();
+                }
+                // The open panel takes its letters; i or Esc closes it, and
+                // any other key closes it and does what it does.
+                if self.details_open && !typing {
+                    match modified_key.as_ref() {
+                        Key::Named(Named::Escape) | Key::Character("i") => {
+                            self.details_open = false;
+                            return Task::none();
+                        }
+                        Key::Character(letter) => {
+                            if let Some(column) = details::Column::for_letter(letter) {
+                                self.toggle_column(column);
+                                return Task::none();
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.details_open = false;
                 }
                 let action = action_for(modified_key.as_ref(), modifiers.shift());
                 // Any key but d again takes back the question.
@@ -1274,28 +1310,9 @@ impl Silverfish {
         let Some(keys) = self.pending_keys.take() else {
             return Task::none();
         };
-        let mut tasks = Vec::new();
-        for c in keys.chars() {
-            // A space is held down (and never let go), to show carrying.
-            if c == ' ' {
-                tasks.push(self.key(keyboard::Event::KeyPressed {
-                    key: Key::Named(Named::Space),
-                    modified_key: Key::Named(Named::Space),
-                    physical_key: keyboard::key::Physical::Unidentified(
-                        keyboard::key::NativeCode::Unidentified,
-                    ),
-                    location: keyboard::Location::Standard,
-                    modifiers: keyboard::Modifiers::empty(),
-                    text: Some(" ".into()),
-                    repeat: false,
-                }));
-                continue;
-            }
-            let typed = c.to_string();
-            if let Some(action) = action_for(Key::Character(typed.as_str()), false) {
-                tasks.push(self.act(action));
-            }
-        }
+        // Each one pressed (a space is held down and never let go, to
+        // show carrying).
+        let tasks: Vec<_> = keys.chars().map(|c| self.key(pressed(c))).collect();
         Task::batch(tasks)
     }
 
@@ -1406,6 +1423,7 @@ impl Silverfish {
                 space::horizontal(),
                 tool(Icon::Filter, "Filter", "/", Action::Filter),
                 tool(Icon::NewFolder, "New folder", "n", Action::NewFolder),
+                tool(Icon::Details, "Details", "i", Action::Details),
                 tool(
                     Icon::Hidden,
                     if self.show_hidden {
@@ -1484,6 +1502,18 @@ impl Silverfish {
             .height(Length::Fill)
             .style(style::window)
             .into();
+        if self.details_open {
+            return iced::widget::stack![
+                window,
+                container(self.details_panel())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::End)
+                    .padding(iced::Padding::new(0.0).bottom(PATH_BAR + 10.0))
+            ]
+            .into();
+        }
         // Messages sit at the bottom, in the middle.
         match pill {
             Some((pill, alpha)) => iced::widget::stack![
@@ -1499,6 +1529,79 @@ impl Silverfish {
             .into(),
             None => window,
         }
+    }
+
+    /// The columns, each with its letter, and whether it is shown.
+    fn details_panel(&self) -> Element<'_, Msg> {
+        let palette = style::palette();
+        let mut rows = column![
+            row![
+                text("Details").size(13).font(style::text(Weight::Semibold)),
+                space::horizontal(),
+                text("i or Esc to close").size(11).color(style::faint()),
+            ]
+            .align_y(Alignment::Center)
+        ]
+        .spacing(8);
+        for column in details::Column::ALL {
+            let on = self.details.contains(&column);
+            let key = container(
+                text(column.letter())
+                    .size(12)
+                    .font(style::text(Weight::Semibold))
+                    .color(style::muted()),
+            )
+            .width(22)
+            .align_x(Alignment::Center)
+            .padding([1, 0])
+            .style(move |_theme: &Theme| container::Style {
+                border: iced::Border {
+                    color: palette.selected,
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                ..container::Style::default()
+            });
+            let mark = container(space().width(8).height(8)).style(move |_theme: &Theme| {
+                container::Style {
+                    background: on.then(|| palette.accent.into()),
+                    border: iced::Border {
+                        color: if on { palette.accent } else { palette.faint },
+                        width: 1.0,
+                        radius: 4.0.into(),
+                    },
+                    ..container::Style::default()
+                }
+            });
+            rows = rows.push(
+                row![
+                    key,
+                    text(column.name()).size(13).color(if on {
+                        style::text_color()
+                    } else {
+                        style::muted()
+                    }),
+                    space::horizontal(),
+                    mark,
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+        container(rows)
+            .width(250)
+            .padding([12, 14])
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(palette.raised.into()),
+                border: iced::Border::default().rounded(12),
+                shadow: iced::Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+                    offset: iced::Vector::new(0.0, 6.0),
+                    blur_radius: 18.0,
+                },
+                ..container::Style::default()
+            })
+            .into()
     }
 
     fn sidebar(&self) -> Element<'_, Msg> {
@@ -1578,6 +1681,16 @@ impl Silverfish {
 
     fn list(&self) -> Element<'_, Msg> {
         let mut list = Column::new().spacing(6);
+        if !self.details.is_empty() {
+            let mut header = row![space::horizontal()].spacing(12);
+            for column in &self.details {
+                header = header.push(cell(
+                    *column,
+                    text(column.name()).size(11).color(style::faint()),
+                ));
+            }
+            list = list.push(container(header).padding([0, 10]));
+        }
         if let Some(query) = &self.filter {
             list = list.push(
                 text_input("Filter this folder", query)
@@ -1622,6 +1735,15 @@ impl Silverfish {
             None => items,
         };
         list.push(items).into()
+    }
+
+    fn toggle_column(&mut self, column: details::Column) {
+        if let Some(at) = self.details.iter().position(|c| *c == column) {
+            self.details.remove(at);
+        } else {
+            self.details.push(column);
+            details::tidy(&mut self.details);
+        }
     }
 
     /// Whether carried items would be dropped into the folder shown.
@@ -1784,7 +1906,16 @@ impl Silverfish {
                 .into(),
             _ => faded(text(name).size(14).color(color), background),
         };
-        mouse_area(row_box(label, background))
+        let mut cells = row![label].spacing(12).align_y(Alignment::Center);
+        for column in &self.details {
+            cells = cells.push(cell(
+                *column,
+                text(column.value(entry, kind_name))
+                    .size(12)
+                    .color(style::muted()),
+            ));
+        }
+        mouse_area(row_box(cells, background))
             .on_press(Msg::Click(i))
             .on_double_click(Msg::DoubleClick(i))
             .into()
@@ -2024,6 +2155,42 @@ fn row_box<'a>(content: impl Into<Element<'a, Msg>>, background: Color) -> Eleme
         .into()
 }
 
+/// The key event for typing `c`.
+fn pressed(c: char) -> keyboard::Event {
+    let key = match c {
+        ' ' => Key::Named(Named::Space),
+        c => Key::Character(c.to_string().into()),
+    };
+    keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: if c.is_uppercase() {
+            keyboard::Modifiers::SHIFT
+        } else {
+            keyboard::Modifiers::empty()
+        },
+        text: Some(c.to_string().into()),
+        repeat: false,
+    }
+}
+
+/// One column's value (or title) in a row of the list.
+fn cell<'a>(column: details::Column, content: iced::widget::Text<'a>) -> Element<'a, Msg> {
+    container(content.wrapping(text::Wrapping::None))
+        .width(column.width())
+        .align_x(if column.right() {
+            Alignment::End
+        } else {
+            Alignment::Start
+        })
+        .clip(true)
+        .into()
+}
+
 /// An item's name as listed: folders end in `/`.
 fn display_name(entry: &Entry) -> String {
     if entry.is_folder() {
@@ -2213,6 +2380,8 @@ mod tests {
             previewed_at: Instant::now(),
             slide: None,
             slide_next: None,
+            details: Vec::new(),
+            details_open: false,
         };
         let _ = app.go(root.to_path_buf(), None);
         finish(&mut app);
@@ -2486,6 +2655,26 @@ mod tests {
         std::fs::write(&path, "safe to delete").unwrap();
         bin::to_bin(std::slice::from_ref(&path), dir.path()).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_details_panel_takes_its_letters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        let _ = app.key(pressed('i'));
+        assert!(app.details_open);
+        let _ = app.key(pressed('m'));
+        let _ = app.key(pressed('s'));
+        assert_eq!(
+            app.details,
+            [details::Column::Size, details::Column::Modified]
+        );
+        let _ = app.key(pressed('m'));
+        assert_eq!(app.details, [details::Column::Size]);
+        // Any other key closes it and does its own thing.
+        let _ = app.key(pressed('j'));
+        assert!(!app.details_open);
+        assert_eq!(current(&app), "b");
     }
 
     #[test]
