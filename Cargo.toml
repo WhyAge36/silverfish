@@ -9,7 +9,8 @@ description = "A keyboard-driven file browser"
 moth-ui.workspace = true
 serde.workspace = true
 toml.workspace = true
-iced = { version = "0.14", features = ["tokio", "svg"] }
+iced = { version = "0.14", features = ["tokio", "svg", "image-without-codecs"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 jiff = "1.1.1"
 tokio = { version = "1.55.0", features = ["rt"] }
 

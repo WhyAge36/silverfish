@@ -9,6 +9,7 @@ mod fs;
 mod icons;
 mod open;
 mod places;
+mod preview;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ use config::Config;
 use fs::{Entry, Kind};
 use icons::Icon;
 use places::Place;
+use preview::Preview;
 
 const SIDEBAR_WIDTH: f32 = 200.0;
 /// Height of a row in the list.
@@ -135,6 +137,8 @@ enum Msg {
     ButtonsHidden(usize),
     Focus(bool),
     Frame(Instant),
+    /// The preview for an item is made.
+    Previewed(PathBuf, Box<Preview>),
 }
 
 struct Silverfish {
@@ -176,6 +180,13 @@ struct Silverfish {
     pending_keys: Option<String>,
     /// How Enter peeks at files.
     peeker: open::Peeker,
+    /// The preview pane's content, for the item at that path.
+    preview: Option<(PathBuf, Preview)>,
+    /// The item whose preview is wanted (made, or being made).
+    preview_wanted: Option<PathBuf>,
+    /// Whether the filter field has the keyboard; clicking the list takes
+    /// it away, and the keys work again.
+    filter_focused: bool,
 }
 
 impl Silverfish {
@@ -208,6 +219,9 @@ impl Silverfish {
         let mut app = Self {
             favourites: places::favourites(&config.favourites, &home),
             peeker: open::Peeker::find(config.peek.as_deref(), &home),
+            preview: None,
+            preview_wanted: None,
+            filter_focused: false,
             locations: places::locations(&home),
             home,
             folder: PathBuf::new(),
@@ -266,6 +280,7 @@ impl Silverfish {
         if folder != self.folder {
             self.selected.clear();
             self.filter = None;
+            self.filter_focused = false;
             self.scroll = Scroll {
                 offset: 0.0,
                 ..self.scroll
@@ -422,6 +437,7 @@ impl Silverfish {
                 if self.filter.is_none() {
                     self.filter = Some(String::new());
                 }
+                self.filter_focused = true;
                 operation::focus(FILTER_ID)
             }
             Action::GoTo => {
@@ -444,6 +460,8 @@ impl Silverfish {
             },
             Action::ToggleHidden => {
                 self.show_hidden = !self.show_hidden;
+                // A folder's preview shows hidden items or not, too.
+                self.preview_wanted = None;
                 let keep = self.current().map(|e| e.path.clone());
                 self.refilter(keep.as_deref());
                 self.show(Toast::plain(if self.show_hidden {
@@ -457,6 +475,7 @@ impl Silverfish {
                 if self.path_input.take().is_some() {
                 } else if self.filter.is_some() {
                     self.filter = None;
+                    self.filter_focused = false;
                     let keep = self.current().map(|e| e.path.clone());
                     self.refilter(keep.as_deref());
                     return self.reveal();
@@ -484,7 +503,7 @@ impl Silverfish {
     }
 
     fn key(&mut self, event: keyboard::Event) -> Task<Msg> {
-        let typing = self.path_input.is_some() || self.filter.is_some();
+        let typing = self.path_input.is_some() || (self.filter.is_some() && self.filter_focused);
         match event {
             keyboard::Event::KeyPressed {
                 key: Key::Named(Named::Shift),
@@ -538,6 +557,36 @@ impl Silverfish {
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        let task = self.handle(msg);
+        Task::batch([task, self.refresh_preview()])
+    }
+
+    /// Starts making the preview when the item under the cursor changed.
+    fn refresh_preview(&mut self) -> Task<Msg> {
+        let entry = self.current().cloned();
+        let wanted = entry.as_ref().map(|e| e.path.clone());
+        if wanted == self.preview_wanted {
+            return Task::none();
+        }
+        self.preview_wanted = wanted;
+        let Some(entry) = entry else {
+            self.preview = None;
+            return Task::none();
+        };
+        let show_hidden = self.show_hidden;
+        Task::perform(
+            async move {
+                let path = entry.path.clone();
+                let made = tokio::task::spawn_blocking(move || preview::make(&entry, show_hidden))
+                    .await
+                    .unwrap_or(Preview::Nothing);
+                (path, made)
+            },
+            |(path, made)| Msg::Previewed(path, Box::new(made)),
+        )
+    }
+
+    fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Key(event) => return self.key(event),
             Msg::Loaded(number, result) => {
@@ -547,11 +596,13 @@ impl Silverfish {
             }
             Msg::Go(path) => return self.go(path, None),
             Msg::Click(i) => {
+                self.filter_focused = false;
                 if i < self.shown.len() {
                     self.cursor = i;
                 }
             }
             Msg::DoubleClick(i) => {
+                self.filter_focused = false;
                 if i < self.shown.len() {
                     self.cursor = i;
                     return self.act(Action::Enter);
@@ -610,7 +661,13 @@ impl Silverfish {
                 self.shift = None;
                 if focused {
                     // Things may have changed while away.
+                    self.preview_wanted = None;
                     return self.load();
+                }
+            }
+            Msg::Previewed(path, made) => {
+                if self.preview_wanted.as_ref() == Some(&path) {
+                    self.preview = Some((path, *made));
                 }
             }
             Msg::Frame(now) => {
@@ -901,11 +958,11 @@ impl Silverfish {
                 .into(),
             );
         }
-        let icon = if entry.is_folder() {
-            Icon::Folder
-        } else {
-            Icon::File
-        };
+        let made = self
+            .preview
+            .as_ref()
+            .filter(|(path, _)| *path == entry.path)
+            .map(|(_, made)| made);
         let mut facts = Column::new().spacing(6);
         let fact = |label: &str, value: String| {
             row![
@@ -914,23 +971,101 @@ impl Silverfish {
             ]
         };
         facts = facts.push(fact("Kind", kind_name(entry)));
+        if let Some(Preview::Folder(Ok((_, count)))) = made {
+            facts = facts.push(fact(
+                "Items",
+                match count {
+                    0 => "None".into(),
+                    1 => "1 item".into(),
+                    n => format!("{n} items"),
+                },
+            ));
+        }
         if entry.kind == Kind::File {
             facts = facts.push(fact("Size", fs::format_size(entry.size)));
         }
         if let Some(modified) = entry.modified {
             facts = facts.push(fact("Modified", format_date(modified)));
         }
-        sheet(
-            column![
-                Icon::view(icon, 40.0, style::muted()),
-                text(entry.name.clone())
-                    .size(20)
-                    .font(style::display(Weight::Semibold)),
-                facts,
+        let name = text(entry.name.clone())
+            .size(20)
+            .font(style::display(Weight::Semibold));
+        let about = column![name, facts].spacing(12);
+
+        let content: Element<'static, Msg> = match made {
+            // Pictures on top, as large as fits, the facts below.
+            Some(Preview::Image(handle)) => column![
+                container(
+                    iced::widget::image(handle.clone())
+                        .content_fit(iced::ContentFit::ScaleDown)
+                        .border_radius(8)
+                )
+                .center(Length::Fill),
+                about,
             ]
-            .spacing(16)
+            .spacing(20)
             .into(),
-        )
+            Some(Preview::Svg(handle)) => column![
+                container(
+                    iced::widget::svg(handle.clone()).content_fit(iced::ContentFit::ScaleDown)
+                )
+                .center(Length::Fill),
+                about,
+            ]
+            .spacing(20)
+            .into(),
+            // Words and lists below the facts, cut off at the sheet's end.
+            Some(Preview::Text { text: body, cut }) => {
+                let mut body = column![
+                    text(body.clone())
+                        .size(12)
+                        .font(iced::Font::MONOSPACE)
+                        .color(style::muted())
+                        .wrapping(text::Wrapping::None)
+                ];
+                if *cut {
+                    body = body.push(text("...").size(12).color(style::faint()));
+                }
+                column![about, container(body).height(Length::Fill).clip(true),]
+                    .spacing(20)
+                    .into()
+            }
+            Some(Preview::Folder(Ok((items, _)))) => {
+                let names = Column::with_children(items.iter().map(|item| {
+                    let color = if item.hidden {
+                        style::faint()
+                    } else {
+                        style::muted()
+                    };
+                    let name = if item.is_folder() {
+                        format!("{}/", item.name)
+                    } else {
+                        item.name.clone()
+                    };
+                    one_line(text(name).size(13).color(color))
+                }))
+                .spacing(6);
+                column![about, container(names).height(Length::Fill).clip(true),]
+                    .spacing(20)
+                    .into()
+            }
+            Some(Preview::Folder(Err(problem))) => {
+                column![about, text(problem.clone()).size(13).color(style::muted()),]
+                    .spacing(20)
+                    .into()
+            }
+            Some(Preview::Nothing) | None => {
+                let icon = if entry.is_folder() {
+                    Icon::Folder
+                } else {
+                    Icon::File
+                };
+                column![Icon::view(icon, 40.0, style::muted()), about]
+                    .spacing(16)
+                    .into()
+            }
+        };
+        sheet(content)
     }
 
     fn path_bar(&self) -> Element<'_, Msg> {
@@ -1055,6 +1190,9 @@ mod tests {
             window: None,
             pending_keys: None,
             peeker: open::Peeker::DefaultApp,
+            preview: None,
+            preview_wanted: None,
+            filter_focused: false,
         };
         let _ = app.go(root.to_path_buf(), None);
         finish(&mut app);
