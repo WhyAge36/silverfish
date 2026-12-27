@@ -36,7 +36,8 @@ pub enum Preview {
 }
 
 /// The preview for `entry`. Blocking: run it off the main thread.
-pub fn make(entry: &Entry, show_hidden: bool) -> Preview {
+/// `still_wanted` lets slow previews give up when the cursor has moved on.
+pub fn make(entry: &Entry, show_hidden: bool, still_wanted: impl Fn() -> bool) -> Preview {
     match entry.kind {
         Kind::Folder => Preview::Folder(
             fs::read_folder(&entry.path)
@@ -55,13 +56,16 @@ pub fn make(entry: &Entry, show_hidden: bool) -> Preview {
             let ext = extension(&entry.path);
             if ext == "svg" {
                 Preview::Svg(svg::Handle::from_path(&entry.path))
-            } else if is_image(&ext) {
-                if entry.size > IMAGE_BYTES {
-                    return Preview::Nothing;
-                }
-                picture(&entry.path).unwrap_or(Preview::Nothing)
+            } else if is_image(&ext) && entry.size <= IMAGE_BYTES {
+                picture(&entry.path)
+                    .or_else(|| system_preview(entry, still_wanted))
+                    .unwrap_or(Preview::Nothing)
+            } else if is_document(&ext) {
+                system_preview(entry, still_wanted).unwrap_or(Preview::Nothing)
             } else {
-                text(&entry.path, entry.size).unwrap_or(Preview::Nothing)
+                text(&entry.path, entry.size)
+                    .or_else(|| system_preview(entry, still_wanted))
+                    .unwrap_or(Preview::Nothing)
             }
         }
     }
@@ -77,6 +81,148 @@ fn is_image(ext: &str) -> bool {
     matches!(
         ext,
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff"
+    )
+}
+
+/// How long to wait before asking the system for a preview: stepping
+/// through a folder passes most items quicker than this, and they need
+/// none.
+const SYSTEM_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
+/// The longest the system may take for one preview.
+#[cfg(target_os = "macos")]
+const SYSTEM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What the system can show of a file Silverfish cannot read itself: a
+/// PDF's first page, a frame of a video, a document, a HEIC photo.
+fn system_preview(entry: &Entry, still_wanted: impl Fn() -> bool) -> Option<Preview> {
+    if entry.size == 0 {
+        return None;
+    }
+    std::thread::sleep(SYSTEM_DELAY);
+    if !still_wanted() {
+        return None;
+    }
+    let png = system_thumbnail(entry)?;
+    picture(&png)
+}
+
+/// Quick Look's thumbnail of the file, made by `qlmanage` and kept in a
+/// temporary folder, one per version of the file.
+#[cfg(target_os = "macos")]
+fn system_thumbnail(entry: &Entry) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    (&entry.path, entry.size, entry.modified).hash(&mut key);
+    let dir = std::env::temp_dir()
+        .join("silverfish-previews")
+        .join(format!("{:016x}", key.finish()));
+    let png = dir.join(format!("{}.png", entry.path.file_name()?.to_string_lossy()));
+    if png.exists() {
+        return Some(png);
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let mut child = Command::new("qlmanage")
+        .args(["-t", "-s", "1200", "-o"])
+        .arg(&dir)
+        .arg(&entry.path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < SYSTEM_TIMEOUT => {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    png.exists().then_some(png)
+}
+
+/// The thumbnail another app already made, in the freedesktop thumbnail
+/// cache (`~/.cache/thumbnails`), named by the MD5 of the file's URI.
+#[cfg(not(target_os = "macos"))]
+fn system_thumbnail(entry: &Entry) -> Option<std::path::PathBuf> {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".cache")))?
+        .join("thumbnails");
+    let name = format!("{:x}.png", md5::compute(file_uri(&entry.path)));
+    ["xx-large", "x-large", "large", "normal"]
+        .iter()
+        .map(|size| cache.join(size).join(&name))
+        .find(|p| p.exists())
+}
+
+/// `file://` and the path, with bytes outside the unreserved set
+/// percent-encoded, as the thumbnail spec asks.
+#[cfg(not(target_os = "macos"))]
+fn file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri
+}
+
+/// Files that are better seen than read, even when they are text inside:
+/// for these the system's preview comes first.
+fn is_document(ext: &str) -> bool {
+    matches!(
+        ext,
+        "pdf"
+            | "ps"
+            | "eps"
+            | "ai"
+            | "epub"
+            | "rtf"
+            | "rtfd"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "pages"
+            | "numbers"
+            | "key"
+            | "mov"
+            | "mp4"
+            | "m4v"
+            | "avi"
+            | "mkv"
+            | "webm"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "psd"
+            | "raw"
+            | "cr2"
+            | "nef"
+            | "dng"
+            | "usdz"
+            | "sketch"
+            | "fig"
     )
 }
 
@@ -160,7 +306,7 @@ mod tests {
         std::fs::write(root.join("sub/.hidden"), "").unwrap();
         std::fs::write(root.join("sub/seen"), "").unwrap();
 
-        match make(&entry(&root.join("notes.md")), false) {
+        match make(&entry(&root.join("notes.md")), false, || true) {
             Preview::Text { text, cut } => {
                 assert_eq!(text, "# Title\n    indented");
                 assert!(!cut);
@@ -168,10 +314,10 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(matches!(
-            make(&entry(&root.join("blob.bin")), false),
+            make(&entry(&root.join("blob.bin")), false, || false),
             Preview::Nothing
         ));
-        match make(&entry(&root.join("sub")), false) {
+        match make(&entry(&root.join("sub")), false, || true) {
             Preview::Folder(Ok((items, count))) => {
                 assert_eq!(count, 1);
                 assert_eq!(items[0].name, "seen");
@@ -180,12 +326,32 @@ mod tests {
         }
     }
 
+    /// Quick Look draws a PDF's first page. Uses qlmanage: run by hand
+    /// with --ignored.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn quick_look_previews_a_pdf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.pdf");
+        std::fs::write(&path, MINIMAL_PDF).unwrap();
+        match make(&entry(&path), false, || true) {
+            Preview::Image(image::Handle::Rgba { width, height, .. }) => {
+                assert!(width > 100 && height > 100, "{width}x{height}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    const MINIMAL_PDF: &str = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n4 0 obj<</Length 44>>stream\nBT /F1 24 Tf 40 300 Td (Silverfish) Tj ET\nendstream endobj\n5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n";
+
     #[test]
     fn long_text_is_cut() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("long.txt");
         std::fs::write(&path, "line\n".repeat(1000)).unwrap();
-        match make(&entry(&path), false) {
+        match make(&entry(&path), false, || true) {
             Preview::Text { text, cut } => {
                 assert_eq!(text.lines().count(), TEXT_LINES);
                 assert!(cut);
@@ -199,7 +365,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wide.png");
         ::image::RgbaImage::new(4096, 1024).save(&path).unwrap();
-        match make(&entry(&path), false) {
+        match make(&entry(&path), false, || true) {
             Preview::Image(handle) => {
                 let image::Handle::Rgba { width, height, .. } = handle else {
                     panic!("not decoded");

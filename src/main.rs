@@ -272,6 +272,8 @@ struct Silverfish {
     select_next: Option<PathBuf>,
     /// In the bin: where its items came from, as far as is known.
     origins: HashMap<PathBuf, PathBuf>,
+    /// How many previews were asked for; the latest is the one wanted.
+    previews: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Silverfish {
@@ -315,6 +317,7 @@ impl Silverfish {
             transfer: None,
             select_next: None,
             origins: HashMap::new(),
+            previews: Arc::default(),
             locations: places::locations(&home),
             home,
             folder: PathBuf::new(),
@@ -973,12 +976,19 @@ impl Silverfish {
             return Task::none();
         };
         let show_hidden = self.show_hidden;
+        // Counts previews asked for, so a slow one can tell it is stale.
+        let number = self.previews.fetch_add(1, Ordering::Relaxed) + 1;
+        let wanted = self.previews.clone();
         Task::perform(
             async move {
                 let path = entry.path.clone();
-                let made = tokio::task::spawn_blocking(move || preview::make(&entry, show_hidden))
-                    .await
-                    .unwrap_or(Preview::Nothing);
+                let made = tokio::task::spawn_blocking(move || {
+                    preview::make(&entry, show_hidden, || {
+                        wanted.load(Ordering::Relaxed) == number
+                    })
+                })
+                .await
+                .unwrap_or(Preview::Nothing);
                 (path, made)
             },
             |(path, made)| Msg::Previewed(path, Box::new(made)),
@@ -1857,6 +1867,7 @@ mod tests {
             transfer: None,
             select_next: None,
             origins: HashMap::new(),
+            previews: Arc::default(),
         };
         let _ = app.go(root.to_path_buf(), None);
         finish(&mut app);
