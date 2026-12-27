@@ -217,7 +217,15 @@ struct Transfer {
 struct Grab {
     items: Vec<PathBuf>,
     from: PathBuf,
+    /// When they were picked up, for the lift.
+    since: Instant,
+    /// Where the card floats (the top of the row it is over, in the list's
+    /// view); it trails the cursor.
+    y: f32,
 }
+
+/// How long picking items up takes to lift them.
+const LIFT: Duration = Duration::from_millis(170);
 
 struct Silverfish {
     home: PathBuf,
@@ -941,6 +949,8 @@ impl Silverfish {
                         self.grab = Some(Grab {
                             items,
                             from: self.folder.clone(),
+                            since: Instant::now(),
+                            y: self.cursor_top(),
                         });
                     }
                 }
@@ -1045,6 +1055,9 @@ impl Silverfish {
 
     fn handle(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
+            // Screenshot windows open in front of whatever someone is
+            // typing into: only the keys typed for them count.
+            Msg::Key(_) if cfg!(feature = "screenshot") => {}
             Msg::Key(event) => return self.key(event),
             Msg::Loaded(number, result) => {
                 if number == self.loading {
@@ -1120,9 +1133,13 @@ impl Silverfish {
                 }
             }
             Msg::Focus(focused) => {
-                // A Shift or Space released in another app never reaches us.
-                self.shift = None;
-                self.grab = None;
+                // A Shift or Space released in another app never reaches
+                // us: going away lets go of them. (Screenshots run in the
+                // background, holding keys typed for them.)
+                if !focused && !cfg!(feature = "screenshot") {
+                    self.shift = None;
+                    self.grab = None;
+                }
                 if focused {
                     // Things may have changed while away.
                     self.preview_wanted = None;
@@ -1224,7 +1241,14 @@ impl Silverfish {
                 }
             }
             Msg::Frame(now) => {
+                let elapsed = now.saturating_duration_since(self.now).as_secs_f32();
                 self.now = now;
+                // The carried card catches up with the cursor, quickly.
+                let target = self.cursor_top();
+                if let Some(grab) = &mut self.grab {
+                    let step = (elapsed * 22.0).min(1.0);
+                    grab.y += (target - grab.y) * step;
+                }
                 if self
                     .slide
                     .is_some_and(|(_, since)| now.saturating_duration_since(since) >= SLIDE)
@@ -1249,6 +1273,21 @@ impl Silverfish {
         };
         let mut tasks = Vec::new();
         for c in keys.chars() {
+            // A space is held down (and never let go), to show carrying.
+            if c == ' ' {
+                tasks.push(self.key(keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Space),
+                    modified_key: Key::Named(Named::Space),
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: Some(" ".into()),
+                    repeat: false,
+                }));
+                continue;
+            }
             let typed = c.to_string();
             if let Some(action) = action_for(Key::Character(typed.as_str()), false) {
                 tasks.push(self.act(action));
@@ -1302,7 +1341,14 @@ impl Silverfish {
     /// Whether something is moving, and needs frames drawn.
     fn animating(&self) -> bool {
         let now = Instant::now();
-        self.slide.is_some() || now.saturating_duration_since(self.previewed_at) < FADE_IN
+        self.slide.is_some()
+            || self.grab.is_some()
+            || now.saturating_duration_since(self.previewed_at) < FADE_IN
+    }
+
+    /// The top of the cursor's row, in the list's view.
+    fn cursor_top(&self) -> f32 {
+        self.cursor as f32 * ROW - self.scroll.offset
     }
 
     /// How far along `duration` it is since `since`, eased.
@@ -1568,21 +1614,157 @@ impl Silverfish {
             .height(Length::Fill)
             .into()
         };
+        let items = match &self.grab {
+            Some(grab) => self.carrying(grab, items),
+            None => items,
+        };
         list.push(items).into()
+    }
+
+    /// Whether carried items would be dropped into the folder shown.
+    fn dropping(&self) -> bool {
+        self.grab.as_ref().is_some_and(|g| g.from != self.folder)
+    }
+
+    /// The colour behind the list's rows: tinted while it is where carried
+    /// items will land.
+    fn list_background(&self) -> Color {
+        let palette = style::palette();
+        if self.dropping() {
+            style::mix(palette.window, palette.accent, 0.05)
+        } else {
+            palette.window
+        }
+    }
+
+    /// The list while carrying: the items float over it on a card, and a
+    /// list they would be dropped into is outlined.
+    fn carrying<'a>(&'a self, grab: &'a Grab, items: Element<'a, Msg>) -> Element<'a, Msg> {
+        let lift = self.progress(grab.since, LIFT);
+        let palette = style::palette();
+        let first = grab.items.first().and_then(|p| p.file_name());
+        let name = first
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let folder = grab.items.first().is_some_and(|p| p.is_dir());
+        let count = grab.items.len();
+        let card = |visible: bool| -> Element<'a, Msg> {
+            let ink = |c: Color| if visible { c } else { Color::TRANSPARENT };
+            let mut content = row![
+                Icon::view(
+                    if folder { Icon::Folder } else { Icon::File },
+                    16.0,
+                    ink(style::muted())
+                ),
+                text(name.clone())
+                    .size(14)
+                    .color(ink(style::text_color()))
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if count > 1 {
+                content = content.push(
+                    container(
+                        text(count.to_string())
+                            .size(11)
+                            .font(style::text(Weight::Bold))
+                            .color(ink(palette.window)),
+                    )
+                    .padding([1, 7])
+                    .style(move |_theme: &Theme| container::Style {
+                        background: visible.then(|| style::accent().into()),
+                        border: iced::Border::default().rounded(9),
+                        ..container::Style::default()
+                    }),
+                );
+            }
+            container(content)
+                .padding([0, 12])
+                .height(ROW)
+                .max_width(320)
+                .align_y(Alignment::Center)
+                .clip(true)
+                .style(move |_theme: &Theme| container::Style {
+                    background: Some(palette.raised.into()),
+                    border: iced::Border {
+                        color: Color {
+                            a: 0.5 * lift,
+                            ..palette.accent
+                        },
+                        width: 1.0,
+                        radius: 8.0.into(),
+                    },
+                    shadow: iced::Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.55 * lift),
+                        offset: iced::Vector::new(0.0, 8.0 * lift),
+                        blur_radius: 20.0 * lift,
+                    },
+                    ..container::Style::default()
+                })
+                .into()
+        };
+        // More than one item: cards fanned out behind the first.
+        let mut pile = iced::widget::Stack::new();
+        for depth in (1..count.min(3)).rev() {
+            let shift = 4.0 * depth as f32 * lift;
+            pile = pile.push(
+                container(card(false)).padding(iced::Padding::new(0.0).left(shift).top(shift)),
+            );
+        }
+        pile = pile.push(card(true));
+        let top = (grab.y + ROW * 0.5 * lift).max(0.0);
+        let floating = container(pile)
+            .padding(iced::Padding::new(0.0).top(top).left(10.0 + 26.0 * lift))
+            .width(Length::Fill)
+            .height(Length::Fill);
+        // Somewhere else, the list is where they will land.
+        let target = self.dropping();
+        let tint = self.list_background();
+        let list = container(items)
+            .padding(if target { 3 } else { 0 })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_theme: &Theme| container::Style {
+                background: target.then(|| tint.into()),
+                border: iced::Border {
+                    color: if target {
+                        Color {
+                            a: 0.6,
+                            ..palette.accent
+                        }
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: 1.5,
+                    radius: 10.0.into(),
+                },
+                ..container::Style::default()
+            });
+        iced::widget::stack![list, floating].into()
     }
 
     fn item(&self, i: usize) -> Element<'_, Msg> {
         let entry = &self.entries[self.shown[i]];
         let at_cursor = i == self.cursor;
-        let selected = self.selected.contains(&entry.path);
+        // What is being carried leaves a faint trace where it was.
+        let carried = self
+            .grab
+            .as_ref()
+            .is_some_and(|g| g.from == self.folder && g.items.contains(&entry.path));
+        let selected = self.selected.contains(&entry.path) && !carried;
         let palette = style::palette();
         let background = match (at_cursor, selected) {
             (true, true) => style::mix(palette.window, palette.accent, 0.3),
             (false, true) => style::mix(palette.window, palette.accent, 0.18),
             (true, false) => palette.selected,
-            (false, false) => palette.window,
+            (false, false) => self.list_background(),
         };
         let color = match entry.kind {
+            _ if carried => Color {
+                a: 0.35,
+                ..style::faint()
+            },
             Kind::Broken => style::faint(),
             _ if entry.hidden => style::muted(),
             _ => style::text_color(),
