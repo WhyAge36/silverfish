@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/silverfish.png" alt="Silverfish icon" width="160"></p>
+
 # Silverfish
 
 A keyboard-driven file browser in the look of
