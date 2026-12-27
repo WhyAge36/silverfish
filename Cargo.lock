@@ -714,11 +714,12 @@ checksum = "edf234dd1594d6dd434a8fb8cada51ddbbc593e40e4a01556a0b31c62da2775b"
 [[package]]
 name = "dusk"
 version = "0.1.0"
-source = "git+https://github.com/WhyAge36/dusk#6f49f107f2bbcf4c37ed56c850b361e927ba823d"
+source = "git+https://github.com/WhyAge36/dusk#3a25612551f262146ad142ebb6fb32b47c305689"
 dependencies = [
  "iced",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "png 0.18.1",
  "raw-window-handle",
  "serde",

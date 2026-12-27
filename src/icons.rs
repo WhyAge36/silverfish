@@ -1,7 +1,8 @@
-//! Silverfish's stroke icons, embedded at compile time and tinted at runtime.
+//! Silverfish's icons: SF Symbols on macOS, its own stroke SVGs (embedded
+//! at compile time, tinted at runtime) elsewhere.
 
 use iced::Color;
-use iced::widget::svg::Svg;
+use iced::Element;
 
 use crate::places::PlaceKind;
 
@@ -37,8 +38,30 @@ impl Icon {
         }
     }
 
-    pub fn view(self, size: f32, color: Color) -> Svg<'static> {
-        dusk::widget::icon(self.bytes(), size, color)
+    /// The SF Symbol shown instead on macOS; the app's own mark has none.
+    fn symbol(self) -> Option<&'static str> {
+        Some(match self {
+            Icon::Home => "house",
+            Icon::Folder => "folder",
+            Icon::Drive => "internaldrive",
+            Icon::Bin => "trash",
+            Icon::File => "doc",
+            Icon::Silverfish => return None,
+            Icon::Eject => "eject",
+            Icon::Filter => "magnifyingglass",
+            Icon::NewFolder => "folder.badge.plus",
+            Icon::Hidden => "eye",
+            Icon::Details => "rectangle.split.3x1",
+        })
+    }
+
+    /// `size` points square in `color`: an SF Symbol on macOS, the SVG
+    /// elsewhere.
+    pub fn view<'a, M: 'a>(self, size: f32, color: Color) -> Element<'a, M> {
+        match self.symbol() {
+            Some(name) => dusk::symbol::icon(name, self.bytes(), size, color),
+            None => dusk::widget::icon(self.bytes(), size, color).into(),
+        }
     }
 
     pub fn of_place(kind: PlaceKind) -> Self {
