@@ -21,6 +21,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use dusk::list::{self, Scroll};
+use dusk::style;
+use dusk::toast::Toast;
+use dusk::widget::{faded, hint, one_line};
 use iced::event;
 use iced::font::Weight;
 use iced::keyboard::{self, Key, key::Named};
@@ -29,10 +33,6 @@ use iced::widget::{
     text_input,
 };
 use iced::{Alignment, Color, Element, Length, Size, Subscription, Task, Theme, window};
-use moth_ui::list::{self, Scroll};
-use moth_ui::style;
-use moth_ui::toast::Toast;
-use moth_ui::widget::{faded, hint, one_line};
 
 use config::Config;
 use fs::{Entry, Kind};
@@ -70,7 +70,7 @@ fn main() -> iced::Result {
             text_color: style::text_color(),
         })
         .default_font(style::BODY)
-        .window(moth_ui::window::settings(
+        .window(dusk::window::settings(
             "silverfish",
             Size::new(1100.0, 700.0),
             Size::new(640.0, 380.0),
@@ -1157,11 +1157,11 @@ impl Silverfish {
             Msg::WindowOpened(id) => {
                 self.window = Some(id);
                 #[cfg(feature = "screenshot")]
-                let shoot = moth_ui::screenshot::after_open(id, "SILVERFISH");
+                let shoot = dusk::screenshot::after_open(id, "SILVERFISH");
                 #[cfg(not(feature = "screenshot"))]
                 let shoot = Task::none();
                 #[cfg(target_os = "macos")]
-                let hide = moth_ui::window::hide_window_buttons(id).map(Msg::ButtonsHidden);
+                let hide = dusk::window::hide_window_buttons(id).map(Msg::ButtonsHidden);
                 #[cfg(not(target_os = "macos"))]
                 let hide = Task::none();
                 return Task::batch([hide, shoot]);
@@ -1377,7 +1377,7 @@ impl Silverfish {
             .now
             .max(Instant::now())
             .saturating_duration_since(since);
-        moth_ui::slide::ease_out(elapsed.as_secs_f32() / duration.as_secs_f32())
+        dusk::slide::ease_out(elapsed.as_secs_f32() / duration.as_secs_f32())
     }
 
     /// The pill for what is under way, if anything.
@@ -1436,7 +1436,7 @@ impl Silverfish {
                 ),
             ]
             .spacing(4)
-            .height(moth_ui::TOP_BAR)
+            .height(dusk::TOP_BAR)
             .align_y(Alignment::Center)
             .padding(iced::Padding::new(0.0).left(EDGE).right(4)),
         )
@@ -1470,7 +1470,7 @@ impl Silverfish {
         let columns: Element<'_, Msg> = match self.slide {
             Some((direction, since)) => {
                 let left = 1.0 - self.progress(since, SLIDE);
-                moth_ui::slide::slide(columns, move |bounds| {
+                dusk::slide::slide(columns, move |bounds| {
                     iced::Vector::new(direction * left * (bounds.width + GAP) / 2.0, 0.0)
                 })
                 .into()

@@ -28,7 +28,7 @@
 
 use std::path::{Path, PathBuf};
 
-use moth_ui::theme::Theme;
+use dusk::theme::Theme;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]

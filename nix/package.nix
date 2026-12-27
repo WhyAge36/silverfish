@@ -3,54 +3,35 @@
   stdenv,
   rustPlatform,
   pkg-config,
-  aws-lc,
-  sqlite,
   patchelf,
   librsvg,
   libicns,
   runtimeLibs ? [ ],
-  # Which of the workspace's apps to build: "moth" or "silverfish".
-  app ? "moth",
 }:
 
 let
-  apps = {
-    moth = {
-      name = "Moth";
-      description = "A minimal, fast mail client";
-      category = "public.app-category.productivity";
-    };
-    silverfish = {
-      name = "Silverfish";
-      description = "A keyboard-driven file browser";
-      category = "public.app-category.utilities";
-    };
-  };
-  info = apps.${app};
+  cargo = lib.importTOML ../Cargo.toml;
 in
 rustPlatform.buildRustPackage rec {
-  pname = app;
-  version = (lib.importTOML ../Cargo.toml).workspace.package.version;
+  pname = "silverfish";
+  inherit (cargo.package) version;
 
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
       ../Cargo.toml
       ../Cargo.lock
-      ../crates
+      ../src
       ../assets
     ];
   };
 
-  cargoLock.lockFile = ../Cargo.lock;
-  cargoBuildFlags = [
-    "-p"
-    app
-  ];
-  cargoTestFlags = cargoBuildFlags;
+  # Dusk comes from git, pinned by Cargo.lock.
+  cargoLock = {
+    lockFile = ../Cargo.lock;
+    allowBuiltinFetchGit = true;
+  };
 
-  # nixpkgs' Rust tooling links C dependencies against nixpkgs' own copies
-  # (found through pkg-config) instead of the crates' bundled sources.
   nativeBuildInputs = [
     pkg-config
   ]
@@ -59,24 +40,20 @@ rustPlatform.buildRustPackage rec {
     librsvg
     libicns
   ];
-  # Mail needs TLS and SQLite; the other apps need neither.
-  buildInputs = lib.optionals (app == "moth") [
-    aws-lc
-    sqlite
-  ];
 
-  # Linux: a desktop entry and icon. macOS: <Name>.app, with bin/<app>
-  # pointing into it, so it starts from Finder, Spotlight and the Dock.
+  # Linux: a desktop entry and icon. macOS: Silverfish.app, with
+  # bin/silverfish pointing into it, so it starts from Finder, Spotlight and
+  # the Dock.
   postInstall =
     if stdenv.hostPlatform.isDarwin then
       ''
-        app=$out/Applications/${info.name}.app/Contents
+        app=$out/Applications/Silverfish.app/Contents
         mkdir -p $app/MacOS $app/Resources .icon
         substitute assets/Info.plist $app/Info.plist \
           --subst-var-by version ${version} \
-          --subst-var-by name ${info.name} \
+          --subst-var-by name Silverfish \
           --subst-var-by exe ${pname} \
-          --subst-var-by category ${info.category}
+          --subst-var-by category public.app-category.utilities
         for size in 16 32 128 256 512 1024; do
           rsvg-convert -w $size -h $size assets/${pname}.svg -o .icon/${pname}_$size.png
         done
@@ -96,7 +73,8 @@ rustPlatform.buildRustPackage rec {
   '';
 
   meta = {
-    inherit (info) description;
+    inherit (cargo.package) description;
+    homepage = "https://github.com/WhyAge36/silverfish";
     license = lib.licenses.gpl3Plus;
     mainProgram = pname;
     platforms = lib.platforms.linux ++ lib.platforms.darwin;

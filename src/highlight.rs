@@ -56,7 +56,7 @@ impl Colours {
     pub fn check(&self) -> Result<(), String> {
         for (field, value) in self.fields() {
             if let Some(value) = value
-                && moth_ui::theme::parse_colour(value).is_none()
+                && dusk::theme::parse_colour(value).is_none()
             {
                 return Err(format!(
                     "syntax.{field}: \"{value}\" is not a colour like \"#c678dd\""
@@ -85,25 +85,25 @@ pub fn init(colours: &Colours) {
     let pick = |value: &Option<String>, default: Color| {
         value
             .as_deref()
-            .and_then(moth_ui::theme::parse_colour)
+            .and_then(dusk::theme::parse_colour)
             .map(|[r, g, b]| Color::from_rgb8(r, g, b))
             .unwrap_or(default)
     };
     let _ = COLOURS.set([
-        moth_ui::style::text_color(),
+        dusk::style::text_color(),
         pick(&colours.keyword, Color::from_rgb8(0xc6, 0x78, 0xdd)),
         pick(&colours.function, Color::from_rgb8(0x61, 0xaf, 0xef)),
         pick(&colours.string, Color::from_rgb8(0x98, 0xc3, 0x79)),
         pick(&colours.kind, Color::from_rgb8(0xe5, 0xc0, 0x7b)),
         pick(&colours.constant, Color::from_rgb8(0xd1, 0x9a, 0x66)),
-        pick(&colours.comment, moth_ui::style::faint()),
+        pick(&colours.comment, dusk::style::faint()),
     ]);
 }
 
 pub fn colour(hue: Hue) -> Color {
     COLOURS
         .get()
-        .map_or(moth_ui::style::text_color(), |c| c[hue as usize])
+        .map_or(dusk::style::text_color(), |c| c[hue as usize])
 }
 
 /// Loads the languages ahead of the first preview of code, which would

@@ -50,8 +50,8 @@ in
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.silverfish;
-      defaultText = lib.literalExpression "moth.packages.\${system}.silverfish";
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      defaultText = lib.literalExpression "silverfish.packages.\${system}.default";
       description = "The Silverfish package to install.";
     };
 

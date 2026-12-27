@@ -1,14 +1,15 @@
 [package]
 name = "silverfish"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
 description = "A keyboard-driven file browser"
+repository = "https://github.com/WhyAge36/silverfish"
 
 [dependencies]
-moth-ui.workspace = true
-serde.workspace = true
-toml.workspace = true
+dusk = { git = "https://github.com/WhyAge36/dusk" }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
 iced = { version = "0.14", features = ["tokio", "svg", "image-without-codecs"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 jiff = "1.1.1"
@@ -31,4 +32,9 @@ tempfile = "3"
 
 [features]
 # Developer aid: with SILVERFISH_SCREENSHOT=<path>, render the window to a PNG and quit.
-screenshot = ["moth-ui/screenshot"]
+screenshot = ["dusk/screenshot"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
