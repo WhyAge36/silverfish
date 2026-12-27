@@ -248,6 +248,13 @@ fn picture(path: &Path) -> Option<Preview> {
     )))
 }
 
+/// Whether the file at `path` is text, going by its start.
+pub fn is_text(path: &Path) -> bool {
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    // An empty file is fine to write in.
+    size == 0 || text(path, size).is_some()
+}
+
 /// The start of a file, if it is text: valid UTF-8 without NUL bytes.
 fn text(path: &Path, size: u64) -> Option<Preview> {
     let mut bytes = Vec::with_capacity(TEXT_BYTES.min(size as usize));

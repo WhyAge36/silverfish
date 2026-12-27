@@ -10,6 +10,8 @@
 //! favourites = ["~", "~/Documents", "~/Programming"]
 //! show_hidden = false
 //! peek = "/path/to/peek"   # optional; found on its own when installed
+//! editor = "nvim"          # what e opens files in
+//! terminal = ["open", "-na", "Ghostty", "--args", "-e"]
 //!
 //! [theme]
 //! accent = "#78baff"
@@ -30,6 +32,11 @@ pub struct Config {
     /// The `peek` tool Enter uses for files, as a path or a name. Unset, it
     /// is looked for; without it, Quick Look itself (or the default app).
     pub peek: Option<String>,
+    /// The editor `e` opens text files and folders in, a path or a name.
+    pub editor: String,
+    /// The terminal the editor runs in: the editor and the file go after
+    /// these words. Empty for an editor with its own window.
+    pub terminal: Vec<String>,
     pub theme: Theme,
 }
 
@@ -39,6 +46,8 @@ impl Default for Config {
             favourites: crate::places::default_favourites(),
             show_hidden: false,
             peek: None,
+            editor: "nvim".into(),
+            terminal: crate::open::default_terminal(),
             theme: Theme::default(),
         }
     }

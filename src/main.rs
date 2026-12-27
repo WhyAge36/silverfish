@@ -97,6 +97,8 @@ enum Action {
     PutBack,
     /// The drive the folder is on.
     Eject,
+    /// A text file or a folder, in the editor.
+    Edit,
 }
 
 /// The action for a typed key. Matches what the key types, not the key
@@ -131,7 +133,8 @@ fn action_for(typed: Key<&str>, shift: bool) -> Option<Action> {
         Key::Character("y") => Action::Copy,
         Key::Character("p") => Action::Paste,
         Key::Character("u") => Action::PutBack,
-        Key::Character("e") => Action::Eject,
+        Key::Character("e") => Action::Edit,
+        Key::Character("E") => Action::Eject,
         Key::Named(Named::Escape) => Action::Escape,
         Key::Character(digit) => match digit.parse::<usize>() {
             Ok(n @ 1..=9) => Action::Favourite(n - 1),
@@ -249,6 +252,8 @@ struct Silverfish {
     pending_keys: Option<String>,
     /// How Enter peeks at files.
     peeker: open::Peeker,
+    /// What `e` opens files in, if it was found.
+    editor: Option<open::Editor>,
     /// The preview pane's content, for the item at that path.
     preview: Option<(PathBuf, Preview)>,
     /// The item whose preview is wanted (made, or being made).
@@ -306,6 +311,7 @@ impl Silverfish {
         let mut app = Self {
             favourites: places::favourites(&config.favourites, &home),
             peeker: open::Peeker::find(config.peek.as_deref(), &home),
+            editor: open::Editor::find(&config.editor, config.terminal.clone(), &home),
             preview: None,
             preview_wanted: None,
             filter_focused: false,
@@ -783,6 +789,24 @@ impl Silverfish {
                     return Task::none();
                 };
                 self.eject(drive)
+            }
+            Action::Edit => {
+                let Some(entry) = self.current().cloned() else {
+                    return Task::none();
+                };
+                let Some(editor) = self.editor.clone() else {
+                    self.show(Toast::plain("No editor found; set one in the config"));
+                    return Task::none();
+                };
+                if entry.kind == Kind::File && !preview::is_text(&entry.path) {
+                    self.show(Toast::with_hint(
+                        "This is not a text file",
+                        "o opens it in its app",
+                    ));
+                    return Task::none();
+                }
+                let folder = self.folder.clone();
+                self.hand_over(&entry, |path| editor.edit(path, &folder))
             }
             Action::Rename => {
                 let Some(entry) = self.current() else {
@@ -1336,18 +1360,17 @@ impl Silverfish {
             .height(Length::Fill)
             .style(style::window)
             .into();
-        // Messages sit over the path bar's end, clear of the list and the
-        // preview's text.
+        // Messages sit at the bottom, in the middle.
         match pill {
             Some((pill, alpha)) => iced::widget::stack![
                 window,
                 container(pill)
                     .width(Length::Fill)
                     .height(Length::Fill)
-                    .align_x(Alignment::End)
+                    .align_x(Alignment::Center)
                     .align_y(Alignment::End)
                     // Rises a little as it appears.
-                    .padding(iced::Padding::new(0.0).right(20).bottom(2.0 + 4.0 * alpha))
+                    .padding(iced::Padding::new(0.0).bottom(2.0 + 4.0 * alpha))
             ]
             .into(),
             None => window,
@@ -1410,7 +1433,7 @@ impl Silverfish {
                     .padding(4)
                     .style(style::ghost),
                 "Eject",
-                Some("e"),
+                Some("E"),
                 iced::widget::tooltip::Position::Right,
             ));
         }
@@ -1856,6 +1879,7 @@ mod tests {
             window: None,
             pending_keys: None,
             peeker: open::Peeker::DefaultApp,
+            editor: None,
             preview: None,
             preview_wanted: None,
             filter_focused: false,
