@@ -1,0 +1,89 @@
+//! Silverfish's configuration file. There are no in-app settings: this file
+//! is normally written by the home-manager module, but it can be written by
+//! hand.
+//!
+//! Location: `$SILVERFISH_CONFIG`, else
+//! `$XDG_CONFIG_HOME/silverfish/config.toml`, else
+//! `~/.config/silverfish/config.toml` (the same on Linux and macOS).
+//!
+//! ```toml
+//! favourites = ["~", "~/Documents", "~/Programming"]
+//! show_hidden = false
+//!
+//! [theme]
+//! accent = "#78baff"
+//! ```
+
+use std::path::{Path, PathBuf};
+
+use moth_ui::theme::Theme;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// The sidebar's favourites, `~/...` or absolute; `1`-`9` jump to them.
+    pub favourites: Vec<String>,
+    /// Whether hidden items show at startup; `.` toggles it.
+    pub show_hidden: bool,
+    pub theme: Theme,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            favourites: crate::places::default_favourites(),
+            show_hidden: false,
+            theme: Theme::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn default_path(home: &Path) -> PathBuf {
+        let env = |key| std::env::var_os(key).filter(|v| !v.is_empty());
+        if let Some(path) = env("SILVERFISH_CONFIG") {
+            return path.into();
+        }
+        env("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("silverfish")
+            .join("config.toml")
+    }
+
+    /// The config at `path`; a missing file gives the defaults.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let config: Self = toml::from_str(text).map_err(|e| e.message().to_owned())?;
+        config.theme.check()?;
+        Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_checks() {
+        let config =
+            Config::parse("favourites = [\"~/Programming\"]\n[theme]\naccent = \"#78baff\"\n")
+                .unwrap();
+        assert_eq!(config.favourites, ["~/Programming"]);
+        assert!(!config.show_hidden);
+        assert!(Config::parse("[theme]\naccent = \"blue\"\n").is_err());
+        assert!(Config::parse("favorites = []\n").is_err());
+        assert_eq!(
+            Config::parse("").unwrap().favourites,
+            crate::places::default_favourites()
+        );
+    }
+}
