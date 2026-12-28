@@ -1929,7 +1929,7 @@ impl Silverfish {
         };
         let Some(entry) = self.current() else {
             return container(Icon::Silverfish.view(
-                72.0,
+                140.0,
                 Color {
                     a: 0.35,
                     ..style::faint()
