@@ -7,6 +7,7 @@
 mod bin;
 mod config;
 mod details;
+mod find;
 mod fs;
 mod highlight;
 mod icons;
@@ -68,6 +69,8 @@ const LIST_ID: &str = "list";
 const FILTER_ID: &str = "filter";
 const PATH_ID: &str = "path";
 const RENAME_ID: &str = "rename";
+const FIND_ID: &str = "find";
+const FIND_LIST_ID: &str = "find-list";
 
 fn main() -> iced::Result {
     iced::application(Silverfish::new, Silverfish::update, Silverfish::view)
@@ -120,6 +123,8 @@ enum Action {
     Edit,
     /// The panel of columns to show beside names.
     Details,
+    /// Find anything below the folder.
+    Find,
 }
 
 /// The action for a typed key. Matches what the key types, not the key
@@ -158,6 +163,7 @@ fn action_for(typed: Key<&str>, shift: bool) -> Option<Action> {
         Key::Character("e") => Action::Edit,
         Key::Character("E") => Action::Eject,
         Key::Character("i") => Action::Details,
+        Key::Character("f") => Action::Find,
         Key::Named(Named::Escape) => Action::Escape,
         Key::Character(digit) => match digit.parse::<usize>() {
             Ok(n @ 1..=9) => Action::Favourite(n - 1),
@@ -187,6 +193,10 @@ enum Msg {
     Focus(bool),
     /// The window's new size.
     Resized(Size),
+    FindChanged(String),
+    FindSubmit,
+    FindScrolled(scrollable::Viewport),
+    FindClick(usize),
     Frame(Instant),
     /// The preview for an item is made.
     Previewed(PathBuf, Box<Preview>),
@@ -325,6 +335,9 @@ struct Silverfish {
     details_open: Option<Instant>,
     /// The window's width, for what fits.
     width: f32,
+    /// Finding below the folder (`f`), and where its list is scrolled.
+    finder: Option<find::Finder>,
+    find_scroll: Scroll,
 }
 
 impl Silverfish {
@@ -382,6 +395,8 @@ impl Silverfish {
             },
             details_open: None,
             width: 1100.0,
+            finder: None,
+            find_scroll: Scroll::default(),
             locations: places::locations(&home),
             home,
             folder: PathBuf::new(),
@@ -421,6 +436,15 @@ impl Silverfish {
 
     fn current(&self) -> Option<&Entry> {
         self.shown.get(self.cursor).map(|&i| &self.entries[i])
+    }
+
+    /// What the preview and the path bar are about: the result under the
+    /// finder's cursor while finding, else the item under the cursor.
+    fn focused(&self) -> Option<&Entry> {
+        match &self.finder {
+            Some(finder) => finder.selected(),
+            None => self.current(),
+        }
     }
 
     fn show(&mut self, toast: Toast) {
@@ -553,6 +577,25 @@ impl Silverfish {
                     .position(|&i| self.entries[i].path == path)
             })
             .unwrap_or(0);
+    }
+
+    /// Scrolls the finder's results just enough to show its cursor.
+    fn reveal_found(&mut self) -> Task<Msg> {
+        let Some(finder) = &self.finder else {
+            return Task::none();
+        };
+        let to = self.find_scroll.offset_showing(finder.cursor, ROW);
+        if to == self.find_scroll.offset {
+            return Task::none();
+        }
+        self.find_scroll.offset = to;
+        operation::scroll_to(
+            FIND_LIST_ID,
+            scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(to),
+            },
+        )
     }
 
     /// Scrolls the list just enough to show the cursor.
@@ -860,6 +903,17 @@ impl Silverfish {
                 };
                 self.eject(drive)
             }
+            Action::Find => {
+                self.filter = None;
+                self.filter_focused = false;
+                self.rename = None;
+                self.finder = Some(find::Finder::start(self.folder.clone(), self.show_hidden));
+                self.find_scroll = Scroll {
+                    offset: 0.0,
+                    ..self.find_scroll
+                };
+                operation::focus(FIND_ID)
+            }
             Action::Details => {
                 self.details_open = match self.details_open {
                     Some(_) => None,
@@ -977,6 +1031,7 @@ impl Silverfish {
     fn key(&mut self, event: keyboard::Event) -> Task<Msg> {
         let typing = self.path_input.is_some()
             || self.rename.is_some()
+            || self.finder.is_some()
             || (self.filter.is_some() && self.filter_focused);
         match event {
             keyboard::Event::KeyPressed {
@@ -1031,6 +1086,27 @@ impl Silverfish {
             } => {
                 if let Some(used) = &mut self.shift {
                     *used = true;
+                }
+                // Finding: the field takes the typing; arrows (or Ctrl and
+                // j/k, n/p) move through the results.
+                if self.finder.is_some() {
+                    let ctrl = modifiers.control();
+                    let step = match modified_key.as_ref() {
+                        Key::Named(Named::ArrowDown) => 1,
+                        Key::Named(Named::ArrowUp) => -1,
+                        Key::Character("j" | "n") if ctrl => 1,
+                        Key::Character("k" | "p") if ctrl => -1,
+                        Key::Named(Named::Escape) => {
+                            self.finder = None;
+                            self.preview_wanted = None;
+                            return Task::none();
+                        }
+                        _ => return Task::none(),
+                    };
+                    if let Some(finder) = &mut self.finder {
+                        finder.step(step);
+                    }
+                    return self.reveal_found();
                 }
                 if modifiers.command() || modifiers.control() {
                     return Task::none();
@@ -1088,7 +1164,7 @@ impl Silverfish {
 
     /// Starts making the preview when the item under the cursor changed.
     fn refresh_preview(&mut self) -> Task<Msg> {
-        let entry = self.current().cloned();
+        let entry = self.focused().cloned();
         let wanted = entry.as_ref().map(|e| e.path.clone());
         if wanted == self.preview_wanted {
             return Task::none();
@@ -1291,6 +1367,31 @@ impl Silverfish {
             }
             Msg::Act(action) => return self.act(action),
             Msg::Resized(size) => self.width = size.width,
+            Msg::FindChanged(query) => {
+                if let Some(finder) = &mut self.finder {
+                    finder.set_query(query);
+                }
+                return self.reveal_found();
+            }
+            Msg::FindScrolled(viewport) => self.find_scroll.update(&viewport),
+            Msg::FindClick(i) => {
+                if let Some(finder) = &mut self.finder {
+                    finder.cursor = i;
+                    finder.step(0);
+                }
+            }
+            Msg::FindSubmit => {
+                let Some(path) = self.finder.as_ref().and_then(|f| f.path(f.cursor)) else {
+                    return Task::none();
+                };
+                self.finder = None;
+                return if path.is_dir() {
+                    self.go(path, None)
+                } else {
+                    let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                    self.go(folder, Some(path))
+                };
+            }
             Msg::EjectDrive(path) => {
                 if let Some(drive) = self.locations.iter().find(|p| p.path == path).cloned() {
                     return self.eject(drive);
@@ -1307,6 +1408,9 @@ impl Silverfish {
                 }
             }
             Msg::Frame(now) => {
+                if let Some(finder) = &mut self.finder {
+                    finder.tick();
+                }
                 if self
                     .details_open
                     .is_some_and(|since| now.saturating_duration_since(since) >= DETAILS_HINT)
@@ -1345,7 +1449,17 @@ impl Silverfish {
         };
         // Each one pressed (a space is held down and never let go, to
         // show carrying).
-        let tasks: Vec<_> = keys.chars().map(|c| self.key(pressed(c))).collect();
+        // While finding, letters type into the field.
+        let mut tasks = Vec::new();
+        for c in keys.chars() {
+            match &self.finder {
+                Some(finder) => {
+                    let query = format!("{}{c}", finder.query);
+                    tasks.push(self.handle(Msg::FindChanged(query)));
+                }
+                None => tasks.push(self.key(pressed(c))),
+            }
+        }
         Task::batch(tasks)
     }
 
@@ -1398,6 +1512,7 @@ impl Silverfish {
         self.slide.is_some()
             || self.grab.is_some()
             || self.details_open.is_some()
+            || self.finder.is_some()
             || now.saturating_duration_since(self.previewed_at) < FADE_IN
     }
 
@@ -1502,7 +1617,7 @@ impl Silverfish {
             .height(Length::Fill);
         let columns = if wide {
             let between: Element<'_, Msg> =
-                if self.current().is_some_and(Entry::is_folder) && self.selected.len() <= 1 {
+                if self.focused().is_some_and(Entry::is_folder) && self.selected.len() <= 1 {
                     divider()
                 } else {
                     space().width(1).into()
@@ -1739,6 +1854,9 @@ impl Silverfish {
     }
 
     fn list(&self) -> Element<'_, Msg> {
+        if let Some(finder) = &self.finder {
+            return self.finder_view(finder);
+        }
         let mut list = Column::new().spacing(6);
         let columns = self.fitting_columns();
         if !columns.is_empty() {
@@ -1955,6 +2073,106 @@ impl Silverfish {
         iced::widget::stack![list, floating].into()
     }
 
+    /// The finder in the list's place: the field, how much matched, and
+    /// the results with their matched letters lit.
+    fn finder_view<'a>(&'a self, finder: &'a find::Finder) -> Element<'a, Msg> {
+        let folder = folder_name(&finder.root);
+        let field = text_input(&format!("Find below {folder}"), &finder.query)
+            .id(FIND_ID)
+            .on_input(Msg::FindChanged)
+            .on_submit(Msg::FindSubmit)
+            .padding([6.0, 10.0])
+            .size(14)
+            .style(style::search);
+        let more = if finder.walking() {
+            "\u{2009}\u{2026}"
+        } else {
+            ""
+        };
+        let status = if finder.query.is_empty() {
+            format!("{} items{more}", group(finder.total()))
+        } else {
+            format!(
+                "{} of {}{more}",
+                group(finder.matched()),
+                group(finder.total())
+            )
+        };
+        let status = container(text(status).size(11).color(style::faint())).padding([0, 10]);
+        let results: Element<'_, Msg> = if finder.query.is_empty() {
+            container(
+                text("Type a few letters of a name or a path")
+                    .size(13)
+                    .color(style::muted()),
+            )
+            .padding(iced::Padding::new(8.0).left(10))
+            .into()
+        } else if finder.count() == 0 {
+            container(text("Nothing matches").size(13).color(style::muted()))
+                .padding(iced::Padding::new(8.0).left(10))
+                .into()
+        } else {
+            scrollable(list::rows(finder.count(), ROW, &self.find_scroll, |i| {
+                self.found_row(finder, i)
+            }))
+            .id(FIND_LIST_ID)
+            .on_scroll(Msg::FindScrolled)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::hidden(),
+            ))
+            .height(Length::Fill)
+            .into()
+        };
+        column![field, status, results].spacing(6).into()
+    }
+
+    /// One result: the folders on the way muted, the name plain, the
+    /// matched letters in the accent.
+    fn found_row(&self, finder: &find::Finder, i: usize) -> Element<'_, Msg> {
+        let palette = style::palette();
+        let background = if i == finder.cursor {
+            palette.selected
+        } else {
+            palette.window
+        };
+        let Some((path, matched)) = finder.row(i) else {
+            return row_box(space(), background);
+        };
+        let trimmed = path.trim_end_matches('/');
+        let name_starts = trimmed.rfind('/').map_or(0, |at| at + 1);
+        let mut spans: Vec<text::Span<'static, ()>> = Vec::new();
+        let mut run = String::new();
+        let mut run_color = None;
+        for (at, (byte, c)) in path.char_indices().enumerate() {
+            let color = if matched.binary_search(&(at as u32)).is_ok() {
+                style::accent()
+            } else if byte >= name_starts {
+                style::text_color()
+            } else {
+                style::muted()
+            };
+            if run_color.is_some_and(|r| r != color) {
+                spans.push(iced::widget::span(std::mem::take(&mut run)).color(run_color.unwrap()));
+            }
+            run_color = Some(color);
+            run.push(c);
+        }
+        if let Some(color) = run_color {
+            spans.push(iced::widget::span(run).color(color));
+        }
+        let label = container(
+            iced::widget::rich_text(spans)
+                .size(14)
+                .wrapping(text::Wrapping::None),
+        )
+        .width(Length::Fill)
+        .clip(true);
+        mouse_area(row_box(label, background))
+            .on_press(Msg::FindClick(i))
+            .on_double_click(Msg::FindSubmit)
+            .into()
+    }
+
     fn item(&self, i: usize) -> Element<'_, Msg> {
         let entry = &self.entries[self.shown[i]];
         let at_cursor = i == self.cursor;
@@ -2013,7 +2231,7 @@ impl Silverfish {
                 .padding(iced::Padding::new(8.0).left(10))
                 .into()
         };
-        let Some(entry) = self.current() else {
+        let Some(entry) = self.focused() else {
             return container(Icon::Silverfish.view(
                 140.0,
                 Color {
@@ -2226,7 +2444,7 @@ impl Silverfish {
                 .into(),
             None => {
                 let path = self
-                    .current()
+                    .focused()
                     .map(|e| e.path.as_path())
                     .unwrap_or(&self.folder);
                 one_line(
@@ -2389,6 +2607,19 @@ fn tool<'a>(
     )
 }
 
+/// 12345 as "12,345".
+fn group(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// "1 item", "3 items".
 fn count_items(n: usize) -> String {
     if n == 1 {
@@ -2500,6 +2731,8 @@ mod tests {
             details: Vec::new(),
             details_open: None,
             width: 1100.0,
+            finder: None,
+            find_scroll: Scroll::default(),
         };
         let _ = app.go(root.to_path_buf(), None);
         finish(&mut app);

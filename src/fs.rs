@@ -35,7 +35,8 @@ impl Entry {
         self.kind == Kind::Folder
     }
 
-    fn read(path: PathBuf) -> io::Result<Self> {
+    /// The item at `path`.
+    pub fn at(path: PathBuf) -> io::Result<Self> {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -71,14 +72,14 @@ impl Entry {
 }
 
 #[cfg(target_os = "macos")]
-fn marked_hidden(meta: &std::fs::Metadata) -> bool {
+pub fn marked_hidden(meta: &std::fs::Metadata) -> bool {
     use std::os::macos::fs::MetadataExt;
     const UF_HIDDEN: u32 = 0x8000;
     meta.st_flags() & UF_HIDDEN != 0
 }
 
 #[cfg(not(target_os = "macos"))]
-fn marked_hidden(_meta: &std::fs::Metadata) -> bool {
+pub fn marked_hidden(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
@@ -88,7 +89,7 @@ pub fn read_folder(folder: &Path) -> io::Result<Vec<Entry>> {
     let mut entries: Vec<Entry> = std::fs::read_dir(folder)?
         .filter_map(|item| item.ok())
         // An item removed while reading is simply left out.
-        .filter_map(|item| Entry::read(item.path()).ok())
+        .filter_map(|item| Entry::at(item.path()).ok())
         .collect();
     entries.sort_by(|a, b| {
         b.is_folder()

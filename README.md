@@ -56,6 +56,7 @@ it, macOS's Quick Look opens directly, and on Linux the default app.
 | `Shift`+`j` / `k` | select while moving; tap `Shift` alone to select or unselect one item |
 | `Esc` | clear the selection (or close the filter or path) |
 | `/` | filter this folder |
+| `f` | find anything below this folder by a few letters of its name or path (respects `.gitignore`); arrows or `Ctrl`+`j`/`k` choose, `Enter` goes there |
 | `i` | detail columns: a panel where each column has a letter (`k` kind, `s` size, `m` modified, `c` created, `p` permissions); `i` or `Esc` closes it |
 | `g` | type a path to go to |
 | `1`-`9` | favourites |
