@@ -24,7 +24,11 @@ pub enum Preview {
     /// The folder's items (hidden ones only when shown), and how many there
     /// are in all.
     Folder(Result<(Vec<Entry>, usize), String>),
-    Image(image::Handle),
+    /// A picture; `opaque` when no part of it is see-through.
+    Image {
+        handle: image::Handle,
+        opaque: bool,
+    },
     Svg(svg::Handle),
     /// The start of a text file; `cut` when there is more. Code comes
     /// coloured too.
@@ -317,11 +321,11 @@ fn picture(path: &Path) -> Option<Preview> {
     };
     let rgba = decoded.to_rgba8();
     let (width, height) = rgba.dimensions();
-    Some(Preview::Image(image::Handle::from_rgba(
-        width,
-        height,
-        rgba.into_raw(),
-    )))
+    let opaque = rgba.pixels().all(|p| p[3] == 255);
+    Some(Preview::Image {
+        handle: image::Handle::from_rgba(width, height, rgba.into_raw()),
+        opaque,
+    })
 }
 
 /// Whether the file at `path` is text, going by its start.
@@ -421,7 +425,10 @@ mod tests {
         let path = dir.path().join("page.pdf");
         std::fs::write(&path, MINIMAL_PDF).unwrap();
         match make(&entry(&path), false, || true) {
-            Preview::Image(image::Handle::Rgba { width, height, .. }) => {
+            Preview::Image {
+                handle: image::Handle::Rgba { width, height, .. },
+                ..
+            } => {
                 assert!(width > 100 && height > 100, "{width}x{height}");
             }
             other => panic!("{other:?}"),
@@ -451,7 +458,7 @@ mod tests {
         let path = dir.path().join("wide.png");
         ::image::RgbaImage::new(4096, 1024).save(&path).unwrap();
         match make(&entry(&path), false, || true) {
-            Preview::Image(handle) => {
+            Preview::Image { handle, .. } => {
                 let image::Handle::Rgba { width, height, .. } = handle else {
                     panic!("not decoded");
                 };

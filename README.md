@@ -48,7 +48,8 @@ it, macOS's Quick Look opens directly, and on Linux the default app.
 | Key | Action |
 |---|---|
 | `j` / `k`, arrows | next / previous item |
-| `l`, `Enter` | enter a folder; on a file, peek at it with [peek](https://github.com/WhyAge36/peek) |
+| `l`, right arrow | enter a folder |
+| `Enter` | enter a folder; on a file, peek at it with [peek](https://github.com/WhyAge36/peek) |
 | `h` | up a level, with the folder you came from selected |
 | `o` | open in the default app |
 | `e` | edit: a text file or folder in nvim, in a new terminal window |

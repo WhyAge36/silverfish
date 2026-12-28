@@ -51,6 +51,15 @@ const EDGE: f32 = 14.0;
 const PATH_BAR: f32 = 30.0;
 /// Space between the list and the preview; a divider sits in the middle.
 const GAP: f32 = 13.0;
+/// Narrower windows show no preview: the list takes its place.
+const NARROW: f32 = 860.0;
+/// Room a name keeps in the list; detail columns that do not fit beside
+/// it are left out.
+const NAME_ROOM: f32 = 150.0;
+/// How long the details panel stays after `i` or a letter in it.
+const DETAILS_HINT: Duration = Duration::from_millis(2200);
+/// How long it takes to fade at the end.
+const DETAILS_FADE: Duration = Duration::from_millis(250);
 /// How long entering or leaving a folder slides for.
 const SLIDE: Duration = Duration::from_millis(190);
 /// How long a preview takes to fade in.
@@ -73,7 +82,7 @@ fn main() -> iced::Result {
         .window(dusk::window::settings(
             "silverfish",
             Size::new(1100.0, 700.0),
-            Size::new(640.0, 380.0),
+            Size::new(480.0, 380.0),
         ))
         .run()
 }
@@ -89,6 +98,8 @@ enum Action {
     Up,
     /// Enter a folder, or peek at a file.
     Enter,
+    /// Enter a folder; on a file, nothing.
+    Into,
     OpenDefault,
     Filter,
     GoTo,
@@ -132,7 +143,8 @@ fn action_for(typed: Key<&str>, shift: bool) -> Option<Action> {
             extend: true,
         },
         Key::Named(Named::ArrowLeft) | Key::Character("h") => Action::Up,
-        Key::Named(Named::ArrowRight | Named::Enter) | Key::Character("l") => Action::Enter,
+        Key::Named(Named::Enter) => Action::Enter,
+        Key::Named(Named::ArrowRight) | Key::Character("l") => Action::Into,
         Key::Character("o") => Action::OpenDefault,
         Key::Character("/") => Action::Filter,
         Key::Character("g") => Action::GoTo,
@@ -173,6 +185,8 @@ enum Msg {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     ButtonsHidden(usize),
     Focus(bool),
+    /// The window's new size.
+    Resized(Size),
     Frame(Instant),
     /// The preview for an item is made.
     Previewed(PathBuf, Box<Preview>),
@@ -307,8 +321,10 @@ struct Silverfish {
     slide_next: Option<f32>,
     /// The columns shown beside names, in list order.
     details: Vec<details::Column>,
-    /// Whether the panel to pick them is open.
-    details_open: bool,
+    /// Since when the panel to pick them is up (it leaves on its own).
+    details_open: Option<Instant>,
+    /// The window's width, for what fits.
+    width: f32,
 }
 
 impl Silverfish {
@@ -364,7 +380,8 @@ impl Silverfish {
                 details::tidy(&mut columns);
                 columns
             },
-            details_open: false,
+            details_open: None,
+            width: 1100.0,
             locations: places::locations(&home),
             home,
             folder: PathBuf::new(),
@@ -725,6 +742,10 @@ impl Silverfish {
                 }
                 None => Task::none(),
             },
+            Action::Into => match self.current() {
+                Some(entry) if entry.is_folder() => self.act(Action::Enter),
+                _ => Task::none(),
+            },
             Action::Enter => {
                 let Some(entry) = self.current().cloned() else {
                     return Task::none();
@@ -840,7 +861,10 @@ impl Silverfish {
                 self.eject(drive)
             }
             Action::Details => {
-                self.details_open = !self.details_open;
+                self.details_open = match self.details_open {
+                    Some(_) => None,
+                    None => Some(Instant::now()),
+                };
                 Task::none()
             }
             Action::Edit => {
@@ -1013,21 +1037,23 @@ impl Silverfish {
                 }
                 // The open panel takes its letters; i or Esc closes it, and
                 // any other key closes it and does what it does.
-                if self.details_open && !typing {
+                if self.details_open.is_some() && !typing {
                     match modified_key.as_ref() {
                         Key::Named(Named::Escape) | Key::Character("i") => {
-                            self.details_open = false;
+                            self.details_open = None;
                             return Task::none();
                         }
                         Key::Character(letter) => {
                             if let Some(column) = details::Column::for_letter(letter) {
                                 self.toggle_column(column);
+                                // Still choosing: it stays a while longer.
+                                self.details_open = Some(Instant::now());
                                 return Task::none();
                             }
                         }
                         _ => {}
                     }
-                    self.details_open = false;
+                    self.details_open = None;
                 }
                 let action = action_for(modified_key.as_ref(), modifiers.shift());
                 // Any key but d again takes back the question.
@@ -1264,6 +1290,7 @@ impl Silverfish {
                 }
             }
             Msg::Act(action) => return self.act(action),
+            Msg::Resized(size) => self.width = size.width,
             Msg::EjectDrive(path) => {
                 if let Some(drive) = self.locations.iter().find(|p| p.path == path).cloned() {
                     return self.eject(drive);
@@ -1280,6 +1307,12 @@ impl Silverfish {
                 }
             }
             Msg::Frame(now) => {
+                if self
+                    .details_open
+                    .is_some_and(|since| now.saturating_duration_since(since) >= DETAILS_HINT)
+                {
+                    self.details_open = None;
+                }
                 let elapsed = now.saturating_duration_since(self.now).as_secs_f32();
                 self.now = now;
                 // The carried card catches up with the cursor, quickly.
@@ -1349,6 +1382,7 @@ impl Silverfish {
                     _,
                 ) => Some(Msg::Key(e)),
                 (iced::Event::Window(window::Event::Focused), _) => Some(Msg::Focus(true)),
+                (iced::Event::Window(window::Event::Resized(size)), _) => Some(Msg::Resized(size)),
                 (iced::Event::Window(window::Event::Unfocused), _) => Some(Msg::Focus(false)),
                 _ => None,
             }),
@@ -1363,6 +1397,7 @@ impl Silverfish {
         let now = Instant::now();
         self.slide.is_some()
             || self.grab.is_some()
+            || self.details_open.is_some()
             || now.saturating_duration_since(self.previewed_at) < FADE_IN
     }
 
@@ -1423,7 +1458,6 @@ impl Silverfish {
                 space::horizontal(),
                 tool(Icon::Filter, "Filter", "/", Action::Filter),
                 tool(Icon::NewFolder, "New folder", "n", Action::NewFolder),
-                tool(Icon::Details, "Details", "i", Action::Details),
                 tool(
                     Icon::Hidden,
                     if self.show_hidden {
@@ -1460,34 +1494,44 @@ impl Silverfish {
 
         // The list and the preview are as wide as each other: entering a
         // folder moves its preview into the list's place, one column over.
-        let columns = row![
-            container(self.list())
-                .width(Length::Fill)
-                .height(Length::Fill),
-            container(preview).width(Length::Fill).height(Length::Fill),
-        ]
-        .spacing(GAP);
+        // The divider between a folder and its preview's folder moves with
+        // them; a narrow window has no preview.
+        let wide = self.shows_preview();
+        let list = container(self.list())
+            .width(Length::Fill)
+            .height(Length::Fill);
+        let columns = if wide {
+            let between: Element<'_, Msg> =
+                if self.current().is_some_and(Entry::is_folder) && self.selected.len() <= 1 {
+                    divider()
+                } else {
+                    space().width(1).into()
+                };
+            row![
+                list,
+                between,
+                container(preview).width(Length::Fill).height(Length::Fill),
+            ]
+            .spacing((GAP - 1.0) / 2.0)
+        } else {
+            row![list]
+        };
         let columns: Element<'_, Msg> = match self.slide {
             Some((direction, since)) => {
                 let left = 1.0 - self.progress(since, SLIDE);
                 dusk::slide::slide(columns, move |bounds| {
-                    iced::Vector::new(direction * left * (bounds.width + GAP) / 2.0, 0.0)
+                    // One column over; alone, the list comes part of the way.
+                    let shift = if wide {
+                        (bounds.width + GAP) / 2.0
+                    } else {
+                        bounds.width * 0.35
+                    };
+                    iced::Vector::new(direction * left * shift, 0.0)
                 })
                 .into()
             }
             None => columns.into(),
         };
-        // Between a folder and its preview's folder, a divider.
-        let columns: Element<'_, Msg> =
-            if self.current().is_some_and(Entry::is_folder) && self.selected.len() <= 1 {
-                iced::widget::stack![
-                    columns,
-                    row![space::horizontal(), divider(), space::horizontal()].height(Length::Fill),
-                ]
-                .into()
-            } else {
-                columns
-            };
         let body = row![
             container(self.sidebar()).width(SIDEBAR_WIDTH),
             divider(),
@@ -1502,10 +1546,16 @@ impl Silverfish {
             .height(Length::Fill)
             .style(style::window)
             .into();
-        if self.details_open {
+        if let Some(since) = self.details_open {
+            let shown = self
+                .now
+                .max(Instant::now())
+                .saturating_duration_since(since);
+            let left = DETAILS_HINT.saturating_sub(shown);
+            let alpha = (left.as_secs_f32() / DETAILS_FADE.as_secs_f32()).min(1.0);
             return iced::widget::stack![
                 window,
-                container(self.details_panel())
+                container(self.details_panel(alpha))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .align_x(Alignment::Center)
@@ -1532,13 +1582,22 @@ impl Silverfish {
     }
 
     /// The columns, each with its letter, and whether it is shown.
-    fn details_panel(&self) -> Element<'_, Msg> {
+    fn details_panel(&self, alpha: f32) -> Element<'_, Msg> {
+        let fade = move |c: Color| Color {
+            a: c.a * alpha,
+            ..c
+        };
         let palette = style::palette();
         let mut rows = column![
             row![
-                text("Details").size(13).font(style::text(Weight::Semibold)),
+                text("Details")
+                    .size(13)
+                    .font(style::text(Weight::Semibold))
+                    .color(fade(style::text_color())),
                 space::horizontal(),
-                text("i or Esc to close").size(11).color(style::faint()),
+                text("i or Esc to close")
+                    .size(11)
+                    .color(fade(style::faint())),
             ]
             .align_y(Alignment::Center)
         ]
@@ -1549,14 +1608,14 @@ impl Silverfish {
                 text(column.letter())
                     .size(12)
                     .font(style::text(Weight::Semibold))
-                    .color(style::muted()),
+                    .color(fade(style::muted())),
             )
             .width(22)
             .align_x(Alignment::Center)
             .padding([1, 0])
             .style(move |_theme: &Theme| container::Style {
                 border: iced::Border {
-                    color: palette.selected,
+                    color: fade(palette.selected),
                     width: 1.0,
                     radius: 5.0.into(),
                 },
@@ -1564,9 +1623,9 @@ impl Silverfish {
             });
             let mark = container(space().width(8).height(8)).style(move |_theme: &Theme| {
                 container::Style {
-                    background: on.then(|| palette.accent.into()),
+                    background: on.then(|| fade(palette.accent).into()),
                     border: iced::Border {
-                        color: if on { palette.accent } else { palette.faint },
+                        color: fade(if on { palette.accent } else { palette.faint }),
                         width: 1.0,
                         radius: 4.0.into(),
                     },
@@ -1576,11 +1635,11 @@ impl Silverfish {
             rows = rows.push(
                 row![
                     key,
-                    text(column.name()).size(13).color(if on {
+                    text(column.name()).size(13).color(fade(if on {
                         style::text_color()
                     } else {
                         style::muted()
-                    }),
+                    })),
                     space::horizontal(),
                     mark,
                 ]
@@ -1592,10 +1651,10 @@ impl Silverfish {
             .width(250)
             .padding([12, 14])
             .style(move |_theme: &Theme| container::Style {
-                background: Some(palette.raised.into()),
+                background: Some(fade(palette.raised).into()),
                 border: iced::Border::default().rounded(12),
                 shadow: iced::Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.45 * alpha),
                     offset: iced::Vector::new(0.0, 6.0),
                     blur_radius: 18.0,
                 },
@@ -1681,9 +1740,10 @@ impl Silverfish {
 
     fn list(&self) -> Element<'_, Msg> {
         let mut list = Column::new().spacing(6);
-        if !self.details.is_empty() {
+        let columns = self.fitting_columns();
+        if !columns.is_empty() {
             let mut header = row![space::horizontal()].spacing(12);
-            for column in &self.details {
+            for column in &columns {
                 header = header.push(cell(
                     *column,
                     text(column.name()).size(11).color(style::faint()),
@@ -1735,6 +1795,32 @@ impl Silverfish {
             None => items,
         };
         list.push(items).into()
+    }
+
+    /// Whether the window is wide enough for the preview.
+    fn shows_preview(&self) -> bool {
+        self.width >= NARROW
+    }
+
+    /// The detail columns that fit beside a name, in order: the rest are
+    /// left out until the window is wider.
+    fn fitting_columns(&self) -> Vec<details::Column> {
+        // The window's padding, the sidebar and its divider, the rows' own
+        // padding.
+        let mut room = self.width - 20.0 - SIDEBAR_WIDTH - 13.0;
+        if self.shows_preview() {
+            room = (room - GAP) / 2.0;
+        }
+        room -= 20.0 + NAME_ROOM;
+        let mut fits = Vec::new();
+        for column in &self.details {
+            room -= column.width() + 12.0;
+            if room < 0.0 {
+                break;
+            }
+            fits.push(*column);
+        }
+        fits
     }
 
     fn toggle_column(&mut self, column: details::Column) {
@@ -1907,9 +1993,9 @@ impl Silverfish {
             _ => faded(text(name).size(14).color(color), background),
         };
         let mut cells = row![label].spacing(12).align_y(Alignment::Center);
-        for column in &self.details {
+        for column in self.fitting_columns() {
             cells = cells.push(cell(
-                *column,
+                column,
                 text(column.value(entry, kind_name))
                     .size(12)
                     .color(style::muted()),
@@ -2002,12 +2088,34 @@ impl Silverfish {
                 .into()
         };
         let shown: Element<'_, Msg> = match made {
-            Some(Preview::Image(handle)) => container(
-                iced::widget::image(handle.clone())
-                    .content_fit(iced::ContentFit::Contain)
-                    .border_radius(8)
-                    .opacity(fade),
+            // A picture (or a page) lies on the window with a soft shadow,
+            // its frame as large as it is; a see-through one has none, as
+            // it has no edge.
+            Some(Preview::Image { handle, opaque }) => container(
+                container(
+                    iced::widget::image(handle.clone())
+                        .width(Length::Shrink)
+                        .height(Length::Shrink)
+                        .content_fit(iced::ContentFit::Contain)
+                        .border_radius(8)
+                        .opacity(fade),
+                )
+                .style(move |_theme: &Theme| container::Style {
+                    border: iced::Border::default().rounded(8),
+                    shadow: iced::Shadow {
+                        color: Color::from_rgba(
+                            0.0,
+                            0.0,
+                            0.0,
+                            if *opaque { 0.55 * fade } else { 0.0 },
+                        ),
+                        offset: iced::Vector::new(0.0, 8.0),
+                        blur_radius: 28.0,
+                    },
+                    ..container::Style::default()
+                }),
             )
+            .padding(16)
             .center(Length::Fill)
             .into(),
             Some(Preview::Svg(handle)) => container(
@@ -2048,16 +2156,13 @@ impl Silverfish {
                 if *cut {
                     body = body.push(text("...").size(12).color(style::faint()));
                 }
-                container(body)
-                    .padding(8)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .clip(true)
-                    .into()
+                text_box(body.into())
             }
             Some(Preview::Nothing | Preview::Folder(_)) => icon(),
             // Not made yet: the frame it will fill, empty.
             None if expect == preview::Expect::Nothing => icon(),
+            // Text comes in its box: the box is there already.
+            None if expect == preview::Expect::Text => text_box(space().into()),
             None => space().into(),
         };
         column![
@@ -2191,6 +2296,17 @@ fn cell<'a>(column: details::Column, content: iced::widget::Text<'a>) -> Element
         .into()
 }
 
+/// Text in a box of its own, like a letter in Moth.
+fn text_box(content: Element<'_, Msg>) -> Element<'_, Msg> {
+    container(content)
+        .padding([18, 20])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .style(style::pane)
+        .into()
+}
+
 /// An item's name as listed: folders end in `/`.
 fn display_name(entry: &Entry) -> String {
     if entry.is_folder() {
@@ -2262,9 +2378,10 @@ fn tool<'a>(
     action: Action,
 ) -> Element<'a, Msg> {
     hint(
-        button(icon.view(18.0, style::muted()))
+        // The size of Moth's toolbar buttons, so the apps' top bars match.
+        button(icon.view(16.0, style::muted()))
             .on_press(Msg::Act(action))
-            .padding(6)
+            .padding(5)
             .style(style::ghost),
         label,
         Some(key),
@@ -2381,7 +2498,8 @@ mod tests {
             slide: None,
             slide_next: None,
             details: Vec::new(),
-            details_open: false,
+            details_open: None,
+            width: 1100.0,
         };
         let _ = app.go(root.to_path_buf(), None);
         finish(&mut app);
@@ -2662,7 +2780,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_in(dir.path());
         let _ = app.key(pressed('i'));
-        assert!(app.details_open);
+        assert!(app.details_open.is_some());
         let _ = app.key(pressed('m'));
         let _ = app.key(pressed('s'));
         assert_eq!(
@@ -2673,8 +2791,43 @@ mod tests {
         assert_eq!(app.details, [details::Column::Size]);
         // Any other key closes it and does its own thing.
         let _ = app.key(pressed('j'));
-        assert!(!app.details_open);
+        assert!(app.details_open.is_none());
         assert_eq!(current(&app), "b");
+    }
+
+    #[test]
+    fn narrow_windows_drop_the_preview_then_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        app.details = details::Column::ALL.to_vec();
+        assert!(app.shows_preview());
+        let wide = app.fitting_columns().len();
+        assert!(wide < details::Column::ALL.len(), "1100 wide fits {wide}");
+        // Without the preview, the list has room for more.
+        app.width = 800.0;
+        assert!(!app.shows_preview());
+        assert!(app.fitting_columns().len() > wide);
+        // The narrowest window keeps the name and drops what does not fit.
+        app.width = 480.0;
+        assert!(app.fitting_columns().is_empty());
+    }
+
+    #[test]
+    fn l_enters_folders_but_leaves_files_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        press(&mut app, "j");
+        press(&mut app, "j");
+        assert_eq!(current(&app), "c.txt");
+        press(&mut app, "l");
+        assert_eq!(app.folder, dir.path());
+        assert_eq!(
+            action_for(Key::Named(Named::Enter), false),
+            Some(Action::Enter)
+        );
+        press(&mut app, "k");
+        press(&mut app, "l");
+        assert_eq!(app.folder, dir.path().join("b"));
     }
 
     #[test]

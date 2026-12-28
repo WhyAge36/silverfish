@@ -18,7 +18,6 @@ pub enum Icon {
     Filter,
     NewFolder,
     Hidden,
-    Details,
 }
 
 impl Icon {
@@ -34,7 +33,6 @@ impl Icon {
             Icon::Filter => include_bytes!("icons/filter.svg"),
             Icon::NewFolder => include_bytes!("icons/new-folder.svg"),
             Icon::Hidden => include_bytes!("icons/hidden.svg"),
-            Icon::Details => include_bytes!("icons/details.svg"),
         }
     }
 
@@ -51,7 +49,6 @@ impl Icon {
             Icon::Filter => "magnifyingglass",
             Icon::NewFolder => "folder.badge.plus",
             Icon::Hidden => "eye",
-            Icon::Details => "rectangle.split.3x1",
         })
     }
 
