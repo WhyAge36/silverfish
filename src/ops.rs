@@ -98,8 +98,8 @@ pub fn transfer(
     mode: Mode,
     cancel: &AtomicBool,
     mut progress: impl FnMut(Progress),
-) -> Result<Vec<PathBuf>, (Vec<PathBuf>, Stopped)> {
-    let fail = |done: &Vec<PathBuf>, e: String| (done.clone(), Stopped::Failed(e));
+) -> Outcome {
+    let fail = |done: &Vec<(PathBuf, PathBuf)>, e: String| (done.clone(), Stopped::Failed(e));
     for item in items {
         if dest.starts_with(item) {
             return Err((
@@ -117,14 +117,14 @@ pub fn transfer(
         };
         if mode == Mode::Move && item.parent() == Some(dest) {
             // Already here.
-            placed.push(item.clone());
+            placed.push((item.clone(), item.clone()));
             continue;
         }
         let target = free_name(dest, &name.to_string_lossy());
         if mode == Mode::Move {
             match std::fs::rename(item, &target) {
                 Ok(()) => {
-                    placed.push(target);
+                    placed.push((item.clone(), target));
                     continue;
                 }
                 // Another disk: copy, then remove.
@@ -152,9 +152,125 @@ pub fn transfer(
         {
             return Err(fail(&placed, e.to_string()));
         }
-        placed.push(target);
+        placed.push((item, target));
     }
     Ok(placed)
+}
+
+/// Items placed, from where to where; on a stop, those placed so far and
+/// why it stopped.
+pub type Outcome = Result<Vec<(PathBuf, PathBuf)>, (Vec<(PathBuf, PathBuf)>, Stopped)>;
+
+/// A change Silverfish made, kept so `z` can take it back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Done {
+    Renamed {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    /// A new folder.
+    Made(PathBuf),
+    /// Items moved, from where to where.
+    Moved(Vec<(PathBuf, PathBuf)>),
+    /// Copies made.
+    Copied(Vec<PathBuf>),
+    /// Items sent to the bin, by where they were.
+    Binned(Vec<PathBuf>),
+}
+
+/// Takes `done` back. Nothing is deleted for good: copies and a new folder
+/// that has gained contents go to the bin. Blocking. Says what was done,
+/// and the item to put the cursor on.
+pub fn undo(done: Done, home: &Path) -> Result<(String, Option<PathBuf>), String> {
+    let taken = |path: &Path| {
+        format!(
+            "Could not undo: {} is there again",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )
+    };
+    match done {
+        Done::Renamed { from, to } => {
+            if exists(&from) {
+                return Err(taken(&from));
+            }
+            std::fs::rename(&to, &from).map_err(|e| e.to_string())?;
+            Ok(("Name put back".into(), Some(from)))
+        }
+        Done::Made(folder) => {
+            // Empty, it simply goes; with something in it, to the bin.
+            if std::fs::remove_dir(&folder).is_err() && exists(&folder) {
+                crate::bin::to_bin(std::slice::from_ref(&folder), home)?;
+                return Ok(("Moved the new folder to the bin".into(), None));
+            }
+            Ok(("Removed the new folder".into(), None))
+        }
+        Done::Moved(pairs) => {
+            let mut back = Vec::new();
+            for (from, to) in pairs.into_iter().filter(|(from, to)| from != to) {
+                if exists(&from) {
+                    return Err(taken(&from));
+                }
+                match std::fs::rename(&to, &from) {
+                    Ok(()) => {}
+                    // It went to another disk: copy it back, then remove.
+                    Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+                        let mut state = Progress::default();
+                        copy(&to, &from, &AtomicBool::new(false), &mut state, &mut |_| {})
+                            .map_err(|stop| match stop {
+                                Stopped::Failed(e) => e,
+                                Stopped::Cancelled => "stopped".into(),
+                            })?;
+                        remove(&to).map_err(|e| e.to_string())?;
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+                back.push(from);
+            }
+            Ok((
+                format!("Moved back {}", items(back.len())),
+                back.into_iter().next(),
+            ))
+        }
+        Done::Copied(copies) => {
+            let present: Vec<PathBuf> = copies.into_iter().filter(|c| exists(c)).collect();
+            crate::bin::to_bin(&present, home)?;
+            Ok((
+                format!(
+                    "Moved the {} to the bin",
+                    if present.len() == 1 {
+                        "copy".to_owned()
+                    } else {
+                        format!("{} copies", present.len())
+                    }
+                ),
+                None,
+            ))
+        }
+        Done::Binned(originals) => {
+            // Where each went in the bin, from the bin's own records.
+            let binned: Vec<PathBuf> = crate::bin::origins(home)
+                .into_iter()
+                .filter(|(_, original)| originals.contains(original))
+                .map(|(binned, _)| binned)
+                .collect();
+            if binned.is_empty() {
+                return Err("Could not undo: not found in the bin".into());
+            }
+            let placed = crate::bin::put_back(&binned, home)?;
+            Ok((
+                format!("Put back {}", items(placed.len())),
+                placed.into_iter().next(),
+            ))
+        }
+    }
+}
+
+fn items(n: usize) -> String {
+    if n == 1 {
+        "1 item".into()
+    } else {
+        format!("{n} items")
+    }
 }
 
 /// Bytes in `path`, through folders; links count as nothing.
@@ -302,7 +418,7 @@ mod tests {
             |p| last = p,
         )
         .unwrap();
-        assert_eq!(placed, [root.join("dest/src 2")]);
+        assert_eq!(placed, [(root.join("src"), root.join("dest/src 2"))]);
         assert_eq!(last, Progress { done: 8, total: 8 });
         assert_eq!(read(&root.join("dest/src 2/deep/two")), "678");
         assert_eq!(
@@ -327,7 +443,7 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        assert_eq!(placed, [root.join("a/file")]);
+        assert_eq!(placed, [(root.join("file"), root.join("a/file"))]);
         assert!(!root.join("file").exists());
         let (_, stopped) = transfer(
             &[root.join("a")],
@@ -363,5 +479,54 @@ mod tests {
         assert!(placed.is_empty());
         assert_eq!(stopped, Stopped::Cancelled);
         assert!(!root.join("dest/big").exists());
+    }
+
+    #[test]
+    fn undo_takes_back_renames_moves_and_new_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join("file"), "x").unwrap();
+
+        let renamed = rename(&root.join("file"), "other").unwrap();
+        let (_, select) = undo(
+            Done::Renamed {
+                from: root.join("file"),
+                to: renamed,
+            },
+            &home,
+        )
+        .unwrap();
+        assert_eq!(select, Some(root.join("file")));
+        assert!(root.join("file").exists() && !root.join("other").exists());
+
+        let moved = transfer(
+            &[root.join("file")],
+            &root.join("a"),
+            Mode::Move,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        undo(Done::Moved(moved), &home).unwrap();
+        assert!(root.join("file").exists() && !root.join("a/file").exists());
+
+        // Something new where it was: the undo says so and changes nothing.
+        let moved = transfer(
+            &[root.join("file")],
+            &root.join("a"),
+            Mode::Move,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        std::fs::write(root.join("file"), "new").unwrap();
+        assert!(undo(Done::Moved(moved), &home).is_err());
+        assert_eq!(read(&root.join("a/file")), "x");
+
+        let made = new_folder(root).unwrap();
+        undo(Done::Made(made.clone()), &home).unwrap();
+        assert!(!made.exists());
     }
 }

@@ -125,6 +125,8 @@ enum Action {
     Details,
     /// Find anything below the folder.
     Find,
+    /// Take back the last change.
+    Undo,
 }
 
 /// The action for a typed key. Matches what the key types, not the key
@@ -164,6 +166,7 @@ fn action_for(typed: Key<&str>, shift: bool) -> Option<Action> {
         Key::Character("E") => Action::Eject,
         Key::Character("i") => Action::Details,
         Key::Character("f") => Action::Find,
+        Key::Character("z") => Action::Undo,
         Key::Named(Named::Escape) => Action::Escape,
         Key::Character(digit) => match digit.parse::<usize>() {
             Ok(n @ 1..=9) => Action::Favourite(n - 1),
@@ -203,7 +206,10 @@ enum Msg {
     RenameChanged(String),
     RenameSubmit,
     /// Items went to the bin (how many), or did not.
-    Binned(Result<usize, String>),
+    Binned(Result<Vec<PathBuf>, String>),
+    /// A change was taken back (what was done, where to put the cursor),
+    /// or not.
+    Undone(Result<(String, Option<PathBuf>), String>),
     Transfer(TransferEvent),
     /// Something in the folder changed on disk.
     Changed,
@@ -230,7 +236,7 @@ enum Watched {
 #[derive(Debug, Clone)]
 enum TransferEvent {
     Progress(ops::Progress),
-    Done(Result<Vec<PathBuf>, (Vec<PathBuf>, ops::Stopped)>),
+    Done(ops::Outcome),
 }
 
 /// A copy or move under way.
@@ -338,6 +344,8 @@ struct Silverfish {
     /// Finding below the folder (`f`), and where its list is scrolled.
     finder: Option<find::Finder>,
     find_scroll: Scroll,
+    /// Changes made, latest last, for `z`.
+    history: Vec<ops::Done>,
 }
 
 impl Silverfish {
@@ -397,6 +405,7 @@ impl Silverfish {
             width: 1100.0,
             finder: None,
             find_scroll: Scroll::default(),
+            history: Vec::new(),
             locations: places::locations(&home),
             home,
             folder: PathBuf::new(),
@@ -706,10 +715,7 @@ impl Silverfish {
         Task::run(rx, Msg::Transfer)
     }
 
-    fn transfer_done(
-        &mut self,
-        result: Result<Vec<PathBuf>, (Vec<PathBuf>, ops::Stopped)>,
-    ) -> Task<Msg> {
+    fn transfer_done(&mut self, result: ops::Outcome) -> Task<Msg> {
         let Some(transfer) = self.transfer.take() else {
             return Task::none();
         };
@@ -719,10 +725,10 @@ impl Silverfish {
         };
         let placed = match result {
             Ok(placed) => {
-                self.show(Toast::plain(format!(
-                    "{copied} {}",
-                    count_items(placed.len())
-                )));
+                self.show(Toast::with_hint(
+                    format!("{copied} {}", count_items(placed.len())),
+                    "z to undo",
+                ));
                 placed
             }
             Err((placed, ops::Stopped::Cancelled)) => {
@@ -740,7 +746,23 @@ impl Silverfish {
             }
         };
         if transfer.dest == self.folder {
-            self.select_next = placed.first().cloned();
+            self.select_next = placed.first().map(|(_, to)| to.clone());
+        }
+        // What did happen can be taken back, even when it stopped halfway.
+        match transfer.mode {
+            ops::Mode::Move => {
+                let moved: Vec<_> = placed.into_iter().filter(|(from, to)| from != to).collect();
+                if !moved.is_empty() {
+                    self.remember(ops::Done::Moved(moved));
+                }
+            }
+            ops::Mode::Copy => {
+                if !placed.is_empty() {
+                    self.remember(ops::Done::Copied(
+                        placed.into_iter().map(|(_, to)| to).collect(),
+                    ));
+                }
+            }
         }
         self.load()
     }
@@ -903,6 +925,26 @@ impl Silverfish {
                 };
                 self.eject(drive)
             }
+            Action::Undo => {
+                let Some(done) = self.history.pop() else {
+                    self.show(Toast::plain("Nothing to undo"));
+                    return Task::none();
+                };
+                if self.transfer.is_some() {
+                    self.history.push(done);
+                    self.show(Toast::plain("One at a time: wait for this one to finish"));
+                    return Task::none();
+                }
+                let home = self.home.clone();
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || ops::undo(done, &home))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                    },
+                    Msg::Undone,
+                )
+            }
             Action::Find => {
                 self.filter = None;
                 self.filter_focused = false;
@@ -951,6 +993,7 @@ impl Silverfish {
             }
             Action::NewFolder => match ops::new_folder(&self.folder) {
                 Ok(path) => {
+                    self.remember(ops::Done::Made(path.clone()));
                     let name = folder_name(&path);
                     self.select_next = Some(path.clone());
                     self.rename = Some((path, name));
@@ -978,12 +1021,11 @@ impl Silverfish {
                     return Task::none();
                 }
                 self.delete_pending = None;
-                let count = targets.len();
                 let home = self.home.clone();
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            bin::to_bin(&targets, &home).map(|()| count)
+                            bin::to_bin(&targets, &home).map(|()| targets)
                         })
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()))
@@ -1300,6 +1342,12 @@ impl Silverfish {
                 match ops::rename(&path, &name) {
                     Ok(renamed) => {
                         self.selected.remove(&path);
+                        if renamed != path {
+                            self.remember(ops::Done::Renamed {
+                                from: path.clone(),
+                                to: renamed.clone(),
+                            });
+                        }
                         self.select_next = Some(renamed);
                         return self.load();
                     }
@@ -1312,12 +1360,13 @@ impl Silverfish {
             }
             Msg::Binned(result) => {
                 match result {
-                    Ok(count) => {
+                    Ok(binned) => {
                         self.selected.clear();
-                        self.show(Toast::plain(format!(
-                            "Moved {} to the bin",
-                            count_items(count)
-                        )));
+                        self.show(Toast::with_hint(
+                            format!("Moved {} to the bin", count_items(binned.len())),
+                            "z to undo",
+                        ));
+                        self.remember(ops::Done::Binned(binned));
                     }
                     Err(e) => {
                         eprintln!("silverfish: bin: {e}");
@@ -1367,6 +1416,24 @@ impl Silverfish {
             }
             Msg::Act(action) => return self.act(action),
             Msg::Resized(size) => self.width = size.width,
+            Msg::Undone(result) => {
+                match result {
+                    Ok((what, select)) => {
+                        self.show(Toast::plain(what));
+                        if let Some(select) = select {
+                            let folder = select.parent().map(Path::to_path_buf);
+                            if folder.as_deref() == Some(self.folder.as_path()) {
+                                self.select_next = Some(select);
+                            } else if let Some(folder) = folder {
+                                // Back where it was: go there to show it.
+                                return self.go(folder, Some(select));
+                            }
+                        }
+                    }
+                    Err(e) => self.show(Toast::plain(e)),
+                }
+                return self.load();
+            }
             Msg::FindChanged(query) => {
                 if let Some(finder) = &mut self.finder {
                     finder.set_query(query);
@@ -1939,6 +2006,15 @@ impl Silverfish {
             fits.push(*column);
         }
         fits
+    }
+
+    /// Keeps `done` for `z`; the oldest go after a while.
+    fn remember(&mut self, done: ops::Done) {
+        const KEPT: usize = 50;
+        if self.history.len() == KEPT {
+            self.history.remove(0);
+        }
+        self.history.push(done);
     }
 
     fn toggle_column(&mut self, column: details::Column) {
@@ -2733,6 +2809,7 @@ mod tests {
             width: 1100.0,
             finder: None,
             find_scroll: Scroll::default(),
+            history: Vec::new(),
         };
         let _ = app.go(root.to_path_buf(), None);
         finish(&mut app);
@@ -3061,6 +3138,27 @@ mod tests {
         press(&mut app, "k");
         press(&mut app, "l");
         assert_eq!(app.folder, dir.path().join("b"));
+    }
+
+    #[test]
+    fn z_takes_back_a_rename_then_the_new_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        press(&mut app, "n");
+        let _ = app.update(Msg::RenameChanged("fresh".into()));
+        let _ = app.update(Msg::RenameSubmit);
+        finish(&mut app);
+        assert!(dir.path().join("fresh").is_dir());
+        assert_eq!(app.history.len(), 2);
+        // What z does runs on another thread; here, by hand.
+        for _ in 0..2 {
+            let done = app.history.pop().unwrap();
+            let result = ops::undo(done, dir.path());
+            let _ = app.update(Msg::Undone(result));
+            finish(&mut app);
+        }
+        assert!(!dir.path().join("fresh").exists());
+        assert!(!dir.path().join(ops::NEW_FOLDER).exists());
     }
 
     #[test]

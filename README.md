@@ -68,6 +68,7 @@ it, macOS's Quick Look opens directly, and on Linux the default app.
 | hold `Space` | carry the selection: it lifts onto a card, walk with `h`/`j`/`k`/`l`, let go to move it into the folder you are in; `Esc` puts it back |
 | `Esc` | also stops a copy or move under way |
 | `u` | in the bin: put back where it came from |
+| `z` | undo the last change: a move, rename, new folder, paste or bin (several times for older ones); nothing is deleted for good, undone copies go to the bin |
 | `E` | eject the drive this folder is on (removable drives also have a button) |
 
 These act on the selection, or else the item under the cursor. A name
