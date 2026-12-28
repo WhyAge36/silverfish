@@ -10,6 +10,8 @@
 //! favourites = ["~", "~/Documents", "~/Programming"]
 //! show_hidden = false
 //! details = ["size", "modified"]   # also "created", "kind", "permissions"
+//! sort = "modified"        # or "name", "size", "created", "kind"
+//! sort_reversed = false
 //! peek = "/path/to/peek"   # optional; found on its own when installed
 //! editor = "nvim"          # what e opens files in
 //! terminal = ["open", "-na", "Ghostty", "--args", "-e"]
@@ -47,6 +49,10 @@ pub struct Config {
     /// these words. Empty for an editor with its own window.
     pub terminal: Vec<String>,
     pub theme: Theme,
+    /// The order of items at startup; `s` changes it.
+    pub sort: crate::sort::By,
+    /// Whether that order is turned around.
+    pub sort_reversed: bool,
     /// The columns beside each name at startup; `i` changes them.
     pub details: Vec<crate::details::Column>,
     /// Colours for code in the preview.
@@ -64,6 +70,8 @@ impl Default for Config {
             theme: Theme::default(),
             syntax: Default::default(),
             details: Vec::new(),
+            sort: Default::default(),
+            sort_reversed: false,
         }
     }
 }

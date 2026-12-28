@@ -32,7 +32,8 @@ let
   settings = {
     inherit (cfg) favourites;
     show_hidden = cfg.showHidden;
-    inherit (cfg) details;
+    inherit (cfg) details sort;
+    sort_reversed = cfg.sortReversed;
     theme = lib.filterAttrs (_: v: v != null) cfg.theme;
     syntax = lib.filterAttrs (_: v: v != null) cfg.syntax;
   }
@@ -128,6 +129,28 @@ in
         The columns shown beside each name at startup. `i` opens a panel
         where each one has its own letter, to turn it on or off.
       '';
+    };
+
+    sort = lib.mkOption {
+      type = lib.types.enum [
+        "name"
+        "kind"
+        "size"
+        "modified"
+        "created"
+      ];
+      default = "name";
+      description = ''
+        The order of items at startup (folders always first). `s` opens a
+        panel where each order has its own letter; the same letter again
+        turns it around.
+      '';
+    };
+
+    sortReversed = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Start with the order turned around (Z to A, smallest or oldest first).";
     };
 
     editor = lib.mkOption {

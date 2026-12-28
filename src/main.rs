@@ -15,6 +15,7 @@ mod open;
 mod ops;
 mod places;
 mod preview;
+mod sort;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -140,6 +141,8 @@ enum Action {
     Details,
     /// Find anything below the folder.
     Find,
+    /// The panel of orders.
+    Sort,
     /// Take back the last change.
     Undo,
 }
@@ -181,6 +184,7 @@ fn action_for(typed: Key<&str>, shift: bool) -> Option<Action> {
         Key::Character("E") => Action::Eject,
         Key::Character("i") => Action::Details,
         Key::Character("f") => Action::Find,
+        Key::Character("s") => Action::Sort,
         Key::Character("z") => Action::Undo,
         Key::Named(Named::Escape) => Action::Escape,
         Key::Character(digit) => match digit.parse::<usize>() {
@@ -358,6 +362,9 @@ struct Silverfish {
     details: Vec<details::Column>,
     /// Since when the panel to pick them is up (it leaves on its own).
     details_open: Option<Instant>,
+    /// The order of items, and since when its panel is up.
+    sort: sort::Order,
+    sort_open: Option<Instant>,
     /// The window's width, for what fits.
     width: f32,
     /// Finding below the folder (`f`), and where its list is scrolled.
@@ -424,6 +431,11 @@ impl Silverfish {
                 columns
             },
             details_open: None,
+            sort: sort::Order {
+                by: config.sort,
+                reversed: config.sort_reversed,
+            },
+            sort_open: None,
             width: start_size().width,
             finder: None,
             find_scroll: Scroll::default(),
@@ -581,7 +593,8 @@ impl Silverfish {
             HashMap::new()
         };
         match result {
-            Ok(entries) => {
+            Ok(mut entries) => {
+                self.sort.apply(&mut entries);
                 self.entries = entries;
                 self.problem = None;
             }
@@ -1009,7 +1022,16 @@ impl Silverfish {
                 };
                 operation::focus(FIND_ID)
             }
+            Action::Sort => {
+                self.details_open = None;
+                self.sort_open = match self.sort_open {
+                    Some(_) => None,
+                    None => Some(Instant::now()),
+                };
+                Task::none()
+            }
             Action::Details => {
+                self.sort_open = None;
                 self.details_open = match self.details_open {
                     Some(_) => None,
                     None => Some(Instant::now()),
@@ -1205,6 +1227,27 @@ impl Silverfish {
                 }
                 if modifiers.command() || modifiers.control() {
                     return Task::none();
+                }
+                // The sort panel takes its letters (the same again turns the
+                // order around); Esc closes it, any other key closes it and
+                // does what it does.
+                if self.sort_open.is_some() && !typing {
+                    match modified_key.as_ref() {
+                        Key::Named(Named::Escape) => {
+                            self.sort_open = None;
+                            return Task::none();
+                        }
+                        Key::Character(letter) => {
+                            if let Some(by) = sort::By::for_letter(letter) {
+                                self.sort = self.sort.pick(by);
+                                self.resort();
+                                self.sort_open = Some(Instant::now());
+                                return self.reveal();
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.sort_open = None;
                 }
                 // The open panel takes its letters; i or Esc closes it, and
                 // any other key closes it and does what it does.
@@ -1474,7 +1517,9 @@ impl Silverfish {
             }
             Msg::ParentLoaded(path, read) => {
                 if self.folder.parent() == Some(path.as_path()) {
-                    self.parent = Some((path, read.unwrap_or_default()));
+                    let mut entries = read.unwrap_or_default();
+                    self.sort.apply(&mut entries);
+                    self.parent = Some((path, entries));
                 }
             }
             Msg::Reveal(path) => {
@@ -1537,7 +1582,11 @@ impl Silverfish {
                     if self.preview.as_ref().map(|(p, _)| p) != Some(&path) {
                         self.previewed_at = Instant::now();
                     }
-                    self.preview = Some((path, *made));
+                    let mut made = *made;
+                    if let Preview::Folder(Ok((items, _))) = &mut made {
+                        self.sort.apply(items);
+                    }
+                    self.preview = Some((path, made));
                 }
             }
             Msg::Frame(now) => {
@@ -1549,6 +1598,12 @@ impl Silverfish {
                     .is_some_and(|since| now.saturating_duration_since(since) >= DETAILS_HINT)
                 {
                     self.details_open = None;
+                }
+                if self
+                    .sort_open
+                    .is_some_and(|since| now.saturating_duration_since(since) >= DETAILS_HINT)
+                {
+                    self.sort_open = None;
                 }
                 let elapsed = now.saturating_duration_since(self.now).as_secs_f32();
                 self.now = now;
@@ -1645,6 +1700,7 @@ impl Silverfish {
         self.slide.is_some()
             || self.grab.is_some()
             || self.details_open.is_some()
+            || self.sort_open.is_some()
             || self.finder.is_some()
             || now.saturating_duration_since(self.previewed_at) < FADE_IN
     }
@@ -1802,16 +1858,26 @@ impl Silverfish {
             .height(Length::Fill)
             .style(style::window)
             .into();
-        if let Some(since) = self.details_open {
+        let panel = match (self.details_open, self.sort_open) {
+            (Some(since), _) => Some((since, true)),
+            (None, Some(since)) => Some((since, false)),
+            (None, None) => None,
+        };
+        if let Some((since, details)) = panel {
             let shown = self
                 .now
                 .max(Instant::now())
                 .saturating_duration_since(since);
             let left = DETAILS_HINT.saturating_sub(shown);
             let alpha = (left.as_secs_f32() / DETAILS_FADE.as_secs_f32()).min(1.0);
+            let panel = if details {
+                self.details_panel(alpha)
+            } else {
+                self.sort_panel(alpha)
+            };
             return iced::widget::stack![
                 window,
-                container(self.details_panel(alpha))
+                container(panel)
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .align_x(Alignment::Center)
@@ -1887,84 +1953,31 @@ impl Silverfish {
 
     /// The columns, each with its letter, and whether it is shown.
     fn details_panel(&self, alpha: f32) -> Element<'_, Msg> {
-        let fade = move |c: Color| Color {
-            a: c.a * alpha,
-            ..c
-        };
-        let palette = style::palette();
-        let mut rows = column![
-            row![
-                text("Details")
-                    .size(13)
-                    .font(style::text(Weight::Semibold))
-                    .color(fade(style::text_color())),
-                space::horizontal(),
-                text("i or Esc to close")
-                    .size(11)
-                    .color(fade(style::faint())),
-            ]
-            .align_y(Alignment::Center)
-        ]
-        .spacing(8);
-        for column in details::Column::ALL {
-            let on = self.details.contains(&column);
-            let key = container(
-                text(column.letter())
-                    .size(12)
-                    .font(style::text(Weight::Semibold))
-                    .color(fade(style::muted())),
-            )
-            .width(22)
-            .align_x(Alignment::Center)
-            .padding([1, 0])
-            .style(move |_theme: &Theme| container::Style {
-                border: iced::Border {
-                    color: fade(palette.selected),
-                    width: 1.0,
-                    radius: 5.0.into(),
-                },
-                ..container::Style::default()
-            });
-            let mark = container(space().width(8).height(8)).style(move |_theme: &Theme| {
-                container::Style {
-                    background: on.then(|| fade(palette.accent).into()),
-                    border: iced::Border {
-                        color: fade(if on { palette.accent } else { palette.faint }),
-                        width: 1.0,
-                        radius: 4.0.into(),
-                    },
-                    ..container::Style::default()
-                }
-            });
-            rows = rows.push(
-                row![
-                    key,
-                    text(column.name()).size(13).color(fade(if on {
-                        style::text_color()
-                    } else {
-                        style::muted()
-                    })),
-                    space::horizontal(),
-                    mark,
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            );
-        }
-        container(rows)
-            .width(250)
-            .padding([12, 14])
-            .style(move |_theme: &Theme| container::Style {
-                background: Some(fade(palette.raised).into()),
-                border: iced::Border::default().rounded(12),
-                shadow: iced::Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.45 * alpha),
-                    offset: iced::Vector::new(0.0, 6.0),
-                    blur_radius: 18.0,
-                },
-                ..container::Style::default()
+        let rows = details::Column::ALL
+            .into_iter()
+            .map(|column| {
+                (
+                    column.letter(),
+                    column.name().to_owned(),
+                    None,
+                    self.details.contains(&column),
+                )
             })
-            .into()
+            .collect();
+        letter_panel("Details", "i or Esc to close", rows, alpha)
+    }
+
+    /// The orders, each with its letter; the one in use says which way.
+    fn sort_panel(&self, alpha: f32) -> Element<'_, Msg> {
+        let rows = sort::By::ALL
+            .into_iter()
+            .map(|by| {
+                let on = self.sort.by == by;
+                let way = on.then(|| by.direction(self.sort.reversed).to_owned());
+                (by.letter(), by.name().to_owned(), way, on)
+            })
+            .collect();
+        letter_panel("Sort", "again to turn around", rows, alpha)
     }
 
     fn sidebar(&self) -> Element<'_, Msg> {
@@ -2135,6 +2148,20 @@ impl Silverfish {
             fits.push(*column);
         }
         fits
+    }
+
+    /// Puts what is shown in the order picked, the cursor staying on its
+    /// item.
+    fn resort(&mut self) {
+        let keep = self.current().map(|e| e.path.clone());
+        self.sort.apply(&mut self.entries);
+        if let Some((_, entries)) = &mut self.parent {
+            self.sort.apply(entries);
+        }
+        if let Some((_, Preview::Folder(Ok((items, _))))) = &mut self.preview {
+            self.sort.apply(items);
+        }
+        self.refilter(keep.as_deref());
     }
 
     /// Keeps `done` for `z`; the oldest go after a while.
@@ -2706,6 +2733,91 @@ fn pressed(c: char) -> keyboard::Event {
     }
 }
 
+/// A small panel of choices, each with its letter: the key chip, the
+/// name, an optional word on it, and a dot when it is on. `alpha` fades it.
+fn letter_panel<'a>(
+    title: &'static str,
+    note: &'static str,
+    rows: Vec<(&'static str, String, Option<String>, bool)>,
+    alpha: f32,
+) -> Element<'a, Msg> {
+    let fade = move |c: Color| Color {
+        a: c.a * alpha,
+        ..c
+    };
+    let palette = style::palette();
+    let mut lines = column![
+        row![
+            text(title)
+                .size(13)
+                .font(style::text(Weight::Semibold))
+                .color(fade(style::text_color())),
+            space::horizontal(),
+            text(note).size(11).color(fade(style::faint())),
+        ]
+        .align_y(Alignment::Center)
+    ]
+    .spacing(8);
+    for (letter, name, word, on) in rows {
+        let key = container(
+            text(letter)
+                .size(12)
+                .font(style::text(Weight::Semibold))
+                .color(fade(style::muted())),
+        )
+        .width(22)
+        .align_x(Alignment::Center)
+        .padding([1, 0])
+        .style(move |_theme: &Theme| container::Style {
+            border: iced::Border {
+                color: fade(palette.selected),
+                width: 1.0,
+                radius: 5.0.into(),
+            },
+            ..container::Style::default()
+        });
+        let mark =
+            container(space().width(8).height(8)).style(move |_theme: &Theme| container::Style {
+                background: on.then(|| fade(palette.accent).into()),
+                border: iced::Border {
+                    color: fade(if on { palette.accent } else { palette.faint }),
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                ..container::Style::default()
+            });
+        let mut line = row![
+            key,
+            text(name).size(13).color(fade(if on {
+                style::text_color()
+            } else {
+                style::muted()
+            })),
+            space::horizontal(),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if let Some(word) = word {
+            line = line.push(text(word).size(11).color(fade(style::muted())));
+        }
+        lines = lines.push(line.push(mark));
+    }
+    container(lines)
+        .width(250)
+        .padding([12, 14])
+        .style(move |_theme: &Theme| container::Style {
+            background: Some(fade(palette.raised).into()),
+            border: iced::Border::default().rounded(12),
+            shadow: iced::Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.45 * alpha),
+                offset: iced::Vector::new(0.0, 6.0),
+                blur_radius: 18.0,
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
 /// One column's value (or title) in a row of the list.
 fn cell<'a>(column: details::Column, content: iced::widget::Text<'a>) -> Element<'a, Msg> {
     container(content.wrapping(text::Wrapping::None))
@@ -2935,6 +3047,8 @@ mod tests {
             slide_next: None,
             details: Vec::new(),
             details_open: None,
+            sort: sort::Order::default(),
+            sort_open: None,
             width: 1100.0,
             finder: None,
             find_scroll: Scroll::default(),
@@ -3310,6 +3424,25 @@ mod tests {
         app.width = 1400.0;
         assert!(!app.shows_parent());
         assert!(app.fitting_columns().len() >= three);
+    }
+
+    #[test]
+    fn s_sorts_and_the_same_letter_turns_it_around() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        std::fs::write(dir.path().join("big.txt"), "x".repeat(50)).unwrap();
+        let _ = app.load();
+        finish(&mut app);
+        let _ = app.key(pressed('s'));
+        assert!(app.sort_open.is_some());
+        let _ = app.key(pressed('s'));
+        assert_eq!(names(&app), ["a", "b", "big.txt", "c.txt"]);
+        let _ = app.key(pressed('s'));
+        assert!(app.sort.reversed);
+        assert_eq!(names(&app)[2..], ["c.txt", "big.txt"]);
+        // Another key closes the panel and does its own thing.
+        let _ = app.key(pressed('j'));
+        assert!(app.sort_open.is_none());
     }
 
     #[test]
