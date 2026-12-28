@@ -219,6 +219,18 @@ enum Msg {
     ParentLoaded(PathBuf, Result<Vec<Entry>, String>),
     /// Show this item in its folder.
     Reveal(PathBuf),
+    /// The pointer moved, while a drag may be on.
+    Pointer(iced::Point),
+    /// The mouse button was let go.
+    Released,
+    /// The pointer is over this item (a row, a place), or over nothing.
+    Hover(Option<PathBuf>),
+    /// Files from another app.
+    FilesHovered,
+    FilesLeft,
+    FileDropped(PathBuf),
+    /// The files dropped so far all arrived.
+    DropIncoming,
     FindChanged(String),
     FindSubmit,
     FindScrolled(scrollable::Viewport),
@@ -282,6 +294,20 @@ struct Grab {
     /// view); it trails the cursor.
     y: f32,
 }
+
+/// Items being dragged with the mouse.
+struct Drag {
+    items: Vec<PathBuf>,
+    /// Where the pointer was when the drag began; until it moves a few
+    /// points, a press is only a click.
+    start: Option<iced::Point>,
+    at: iced::Point,
+    active: bool,
+    since: Instant,
+}
+
+/// How far the pointer moves before a press becomes a drag.
+const DRAG_START: f32 = 6.0;
 
 /// How long picking items up takes to lift them.
 const LIFT: Duration = Duration::from_millis(170);
@@ -375,6 +401,16 @@ struct Silverfish {
     history: Vec<ops::Done>,
     /// Whether an undo is under way.
     undoing: bool,
+    drag: Option<Drag>,
+    /// The folder under the pointer (a row, a place, the folder above), to
+    /// drop on.
+    hover: Option<PathBuf>,
+    /// Whether Option (Alt) is held: dropping copies instead of moving.
+    alt: bool,
+    /// Files from another app hovering over the window, and those dropped
+    /// so far (they arrive one by one).
+    files_hovering: bool,
+    incoming: Vec<PathBuf>,
     /// The folder above and what is in it, for the parent column.
     parent: Option<(PathBuf, Vec<Entry>)>,
     height: f32,
@@ -444,6 +480,11 @@ impl Silverfish {
             find_scroll: Scroll::default(),
             history: Vec::new(),
             undoing: false,
+            drag: None,
+            hover: None,
+            alt: false,
+            files_hovering: false,
+            incoming: Vec::new(),
             parent: None,
             height: start_size().height,
             locations: places::locations(&home),
@@ -754,6 +795,36 @@ impl Silverfish {
     /// Starts copying or moving `items` into the folder shown, on its own
     /// thread.
     fn start_transfer(&mut self, items: Vec<PathBuf>, mode: ops::Mode) -> Task<Msg> {
+        let dest = self.folder.clone();
+        self.start_transfer_into(items, mode, dest)
+    }
+
+    /// Lets go of dragged items over the folder under the pointer: moved
+    /// there, or copied with Option held.
+    fn drop_dragged(&mut self, items: Vec<PathBuf>) -> Task<Msg> {
+        let Some(target) = self.hover.clone().filter(|p| p.is_dir()) else {
+            return Task::none();
+        };
+        // Onto itself, or where they already are: nothing to do.
+        if items.contains(&target) || items.iter().all(|i| i.parent() == Some(target.as_path())) {
+            return Task::none();
+        }
+        let mode = if self.alt {
+            ops::Mode::Copy
+        } else {
+            ops::Mode::Move
+        };
+        self.selected.clear();
+        self.start_transfer_into(items, mode, target)
+    }
+
+    /// Starts copying or moving `items` into `dest`, on its own thread.
+    fn start_transfer_into(
+        &mut self,
+        items: Vec<PathBuf>,
+        mode: ops::Mode,
+        dest: PathBuf,
+    ) -> Task<Msg> {
         if items.is_empty() {
             return Task::none();
         }
@@ -761,7 +832,6 @@ impl Silverfish {
             self.show(Toast::plain("One at a time: wait for this one to finish"));
             return Task::none();
         }
-        let dest = self.folder.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.transfer = Some(Transfer {
             mode,
@@ -1160,6 +1230,11 @@ impl Silverfish {
             || self.finder.is_some()
             || (self.filter.is_some() && self.filter_focused);
         match event {
+            keyboard::Event::ModifiersChanged(modifiers) => {
+                // Option held while dropping dragged items copies them.
+                self.alt = modifiers.alt();
+                Task::none()
+            }
             keyboard::Event::KeyPressed {
                 key: Key::Named(Named::Space),
                 repeat,
@@ -1363,6 +1438,19 @@ impl Silverfish {
                 }
                 if i < self.shown.len() {
                     self.cursor = i;
+                    // Pressed on something selected: all of it can be dragged.
+                    let items = match self.current() {
+                        Some(e) if self.selected.contains(&e.path) => self.targets(),
+                        Some(e) => vec![e.path.clone()],
+                        None => Vec::new(),
+                    };
+                    self.drag = (!items.is_empty()).then(|| Drag {
+                        items,
+                        start: None,
+                        at: iced::Point::ORIGIN,
+                        active: false,
+                        since: Instant::now(),
+                    });
                 }
             }
             Msg::DoubleClick(i) => {
@@ -1531,6 +1619,42 @@ impl Silverfish {
                     self.parent = Some((path, entries));
                 }
             }
+            Msg::Pointer(at) => {
+                if let Some(drag) = &mut self.drag {
+                    let start = *drag.start.get_or_insert(at);
+                    drag.at = at;
+                    if !drag.active && start.distance(at) > DRAG_START {
+                        drag.active = true;
+                        drag.since = Instant::now();
+                    }
+                }
+            }
+            Msg::Released => {
+                if let Some(drag) = self.drag.take()
+                    && drag.active
+                {
+                    return self.drop_dragged(drag.items);
+                }
+            }
+            Msg::Hover(path) => self.hover = path,
+            Msg::FilesHovered => self.files_hovering = true,
+            Msg::FilesLeft => self.files_hovering = false,
+            Msg::FileDropped(path) => {
+                self.files_hovering = false;
+                self.incoming.push(path);
+                // Each file comes on its own; wait a moment for the rest.
+                if self.incoming.len() == 1 {
+                    return Task::perform(
+                        async { tokio::time::sleep(Duration::from_millis(80)).await },
+                        |()| Msg::DropIncoming,
+                    );
+                }
+            }
+            Msg::DropIncoming => {
+                let items = std::mem::take(&mut self.incoming);
+                // From another app, files are copied in: the originals stay.
+                return self.start_transfer(items, ops::Mode::Copy);
+            }
             Msg::Reveal(path) => {
                 if let Some(folder) = path.parent().map(Path::to_path_buf) {
                     return self.go(folder, Some(path));
@@ -1655,6 +1779,24 @@ impl Silverfish {
                     let query = format!("{}{c}", finder.query);
                     tasks.push(self.handle(Msg::FindChanged(query)));
                 }
+                // `@`: drag the item under the cursor partway over the
+                // first folder, to show dragging.
+                None if c == '@' => {
+                    let cursor = self.cursor;
+                    let folder = self
+                        .entries
+                        .iter()
+                        .find(|e| e.is_folder())
+                        .map(|e| e.path.clone());
+                    for msg in [
+                        Msg::Click(cursor),
+                        Msg::Pointer(iced::Point::new(520.0, 200.0)),
+                        Msg::Pointer(iced::Point::new(560.0, 140.0)),
+                        Msg::Hover(folder),
+                    ] {
+                        tasks.push(self.handle(msg));
+                    }
+                }
                 None => tasks.push(self.key(pressed(c))),
             }
         }
@@ -1695,10 +1837,31 @@ impl Silverfish {
                 ) => Some(Msg::Key(e)),
                 (iced::Event::Window(window::Event::Focused), _) => Some(Msg::Focus(true)),
                 (iced::Event::Window(window::Event::Resized(size)), _) => Some(Msg::Resized(size)),
+                (iced::Event::Window(window::Event::FileHovered(_)), _) => Some(Msg::FilesHovered),
+                (iced::Event::Window(window::Event::FilesHoveredLeft), _) => Some(Msg::FilesLeft),
+                (iced::Event::Window(window::Event::FileDropped(path)), _) => {
+                    Some(Msg::FileDropped(path))
+                }
+                (iced::Event::Keyboard(e @ keyboard::Event::ModifiersChanged(_)), _) => {
+                    Some(Msg::Key(e))
+                }
                 (iced::Event::Window(window::Event::Unfocused), _) => Some(Msg::Focus(false)),
                 _ => None,
             }),
             window::open_events().map(Msg::WindowOpened),
+            if self.drag.is_some() {
+                event::listen_with(|event, _status, _id| match event {
+                    iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                        Some(Msg::Pointer(position))
+                    }
+                    iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                        iced::mouse::Button::Left,
+                    )) => Some(Msg::Released),
+                    _ => None,
+                })
+            } else {
+                Subscription::none()
+            },
             Subscription::run_with((self.folder.clone(), Watched::Folder), watch),
             Subscription::run_with((places::drives_folder(), Watched::Drives), watch),
         ])
@@ -1709,6 +1872,7 @@ impl Silverfish {
         let now = Instant::now();
         self.slide.is_some()
             || self.grab.is_some()
+            || self.drag.as_ref().is_some_and(|d| d.active)
             || self.details_open.is_some()
             || self.sort_open.is_some()
             || self.finder.as_ref().is_some_and(find::Finder::busy)
@@ -1868,6 +2032,22 @@ impl Silverfish {
             .height(Length::Fill)
             .style(style::window)
             .into();
+        // Dragged items float under the pointer.
+        let window: Element<'_, Msg> = match &self.drag {
+            Some(drag) if drag.active => {
+                let lift = self.progress(drag.since, LIFT);
+                iced::widget::stack![
+                    window,
+                    container(card_pile(&drag.items, lift)).padding(
+                        iced::Padding::new(0.0)
+                            .left(drag.at.x + 14.0)
+                            .top(drag.at.y + 8.0)
+                    ),
+                ]
+                .into()
+            }
+            _ => window,
+        };
         let panel = match (self.details_open, self.sort_open) {
             (Some(since), _) => Some((since, true)),
             (None, Some(since)) => Some((since, false)),
@@ -1951,11 +2131,18 @@ impl Silverfish {
             } else {
                 Msg::Reveal(entry.path.clone())
             };
+            let background = if self.drop_target(&entry.path) {
+                style::mix(palette.window, palette.accent, 0.35)
+            } else {
+                background
+            };
             mouse_area(row_box(
                 faded(text(display_name(entry)).size(14).color(color), background),
                 background,
             ))
             .on_press(target)
+            .on_enter(Msg::Hover(Some(entry.path.clone())))
+            .on_exit(Msg::Hover(None))
             .into()
         }));
         container(column).height(Length::Fill).clip(true).into()
@@ -2027,6 +2214,7 @@ impl Silverfish {
     }
 
     fn place<'a>(&'a self, place: &'a Place, active: bool) -> Element<'a, Msg> {
+        let target = self.drop_target(&place.path);
         let color = if active {
             style::text_color()
         } else {
@@ -2056,12 +2244,21 @@ impl Silverfish {
                 .width(Length::Fill)
                 .align_y(Alignment::Center)
                 .style(move |_theme: &Theme| container::Style {
-                    background: active.then(|| style::palette().selected.into()),
+                    background: if target {
+                        Some(
+                            style::mix(style::palette().window, style::palette().accent, 0.35)
+                                .into(),
+                        )
+                    } else {
+                        active.then(|| style::palette().selected.into())
+                    },
                     border: iced::Border::default().rounded(8),
                     ..container::Style::default()
                 }),
         )
         .on_press(Msg::Go(place.path.clone()))
+        .on_enter(Msg::Hover(Some(place.path.clone())))
+        .on_exit(Msg::Hover(None))
         .into()
     }
 
@@ -2122,6 +2319,7 @@ impl Silverfish {
         };
         let items = match &self.grab {
             Some(grab) => self.carrying(grab, items),
+            None if self.files_hovering => self.drop_zone(items),
             None => items,
         };
         list.push(items).into()
@@ -2192,9 +2390,20 @@ impl Silverfish {
         }
     }
 
-    /// Whether carried items would be dropped into the folder shown.
+    /// Whether carried items (or files from another app) would be dropped
+    /// into the folder shown.
     fn dropping(&self) -> bool {
-        self.grab.as_ref().is_some_and(|g| g.from != self.folder)
+        self.files_hovering || self.grab.as_ref().is_some_and(|g| g.from != self.folder)
+    }
+
+    /// Whether dragged items would land in the folder at `path`, under the
+    /// pointer.
+    fn drop_target(&self, path: &Path) -> bool {
+        self.drag
+            .as_ref()
+            .is_some_and(|d| d.active && !d.items.iter().any(|i| i == path))
+            && self.hover.as_deref() == Some(path)
+            && path.is_dir()
     }
 
     /// The colour behind the list's rows: tinted while it is where carried
@@ -2212,87 +2421,21 @@ impl Silverfish {
     /// list they would be dropped into is outlined.
     fn carrying<'a>(&'a self, grab: &'a Grab, items: Element<'a, Msg>) -> Element<'a, Msg> {
         let lift = self.progress(grab.since, LIFT);
-        let palette = style::palette();
-        let first = grab.items.first().and_then(|p| p.file_name());
-        let name = first
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let folder = grab.items.first().is_some_and(|p| p.is_dir());
-        let count = grab.items.len();
-        let card = |visible: bool| -> Element<'a, Msg> {
-            let ink = |c: Color| if visible { c } else { Color::TRANSPARENT };
-            let mut content = row![
-                Icon::view(
-                    if folder { Icon::Folder } else { Icon::File },
-                    16.0,
-                    ink(style::muted())
-                ),
-                text(name.clone())
-                    .size(14)
-                    .color(ink(style::text_color()))
-                    .wrapping(text::Wrapping::None),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-            if count > 1 {
-                content = content.push(
-                    container(
-                        text(count.to_string())
-                            .size(11)
-                            .font(style::text(Weight::Bold))
-                            .color(ink(palette.window)),
-                    )
-                    .padding([1, 7])
-                    .style(move |_theme: &Theme| container::Style {
-                        background: visible.then(|| style::accent().into()),
-                        border: iced::Border::default().rounded(9),
-                        ..container::Style::default()
-                    }),
-                );
-            }
-            container(content)
-                .padding([0, 12])
-                .height(ROW)
-                .max_width(320)
-                .align_y(Alignment::Center)
-                .clip(true)
-                .style(move |_theme: &Theme| container::Style {
-                    background: Some(palette.raised.into()),
-                    border: iced::Border {
-                        color: Color {
-                            a: 0.5 * lift,
-                            ..palette.accent
-                        },
-                        width: 1.0,
-                        radius: 8.0.into(),
-                    },
-                    shadow: iced::Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.55 * lift),
-                        offset: iced::Vector::new(0.0, 8.0 * lift),
-                        blur_radius: 20.0 * lift,
-                    },
-                    ..container::Style::default()
-                })
-                .into()
-        };
-        // More than one item: cards fanned out behind the first.
-        let mut pile = iced::widget::Stack::new();
-        for depth in (1..count.min(3)).rev() {
-            let shift = 4.0 * depth as f32 * lift;
-            pile = pile.push(
-                container(card(false)).padding(iced::Padding::new(0.0).left(shift).top(shift)),
-            );
-        }
-        pile = pile.push(card(true));
         let top = (grab.y + ROW * 0.5 * lift).max(0.0);
-        let floating = container(pile)
+        let floating = container(card_pile(&grab.items, lift))
             .padding(iced::Padding::new(0.0).top(top).left(10.0 + 26.0 * lift))
             .width(Length::Fill)
             .height(Length::Fill);
-        // Somewhere else, the list is where they will land.
+        iced::widget::stack![self.drop_zone(items), floating].into()
+    }
+
+    /// The list, outlined and tinted when what is carried (or dragged in
+    /// from another app) will land in it.
+    fn drop_zone<'a>(&self, items: Element<'a, Msg>) -> Element<'a, Msg> {
+        let palette = style::palette();
         let target = self.dropping();
         let tint = self.list_background();
-        let list = container(items)
+        container(items)
             .padding(if target { 3 } else { 0 })
             .width(Length::Fill)
             .height(Length::Fill)
@@ -2311,8 +2454,8 @@ impl Silverfish {
                     radius: 10.0.into(),
                 },
                 ..container::Style::default()
-            });
-        iced::widget::stack![list, floating].into()
+            })
+            .into()
     }
 
     /// The finder in the list's place: the field, how much matched, and
@@ -2431,6 +2574,11 @@ impl Silverfish {
             (true, false) => palette.selected,
             (false, false) => self.list_background(),
         };
+        let background = if self.drop_target(&entry.path) {
+            style::mix(palette.window, palette.accent, 0.35)
+        } else {
+            background
+        };
         let color = match entry.kind {
             _ if carried => Color {
                 a: 0.35,
@@ -2464,6 +2612,8 @@ impl Silverfish {
         mouse_area(row_box(cells, background))
             .on_press(Msg::Click(i))
             .on_double_click(Msg::DoubleClick(i))
+            .on_enter(Msg::Hover(Some(entry.path.clone())))
+            .on_exit(Msg::Hover(None))
             .into()
     }
 
@@ -2703,6 +2853,82 @@ impl Silverfish {
             .padding([0.0, EDGE])
             .into()
     }
+}
+
+/// The carried items as a card (the first one's name, how many), with
+/// more cards fanned out behind it; `lift` from 0 (lying flat) to 1.
+fn card_pile<'a>(items: &[PathBuf], lift: f32) -> Element<'a, Msg> {
+    let palette = style::palette();
+    let name = items
+        .first()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let folder = items.first().is_some_and(|p| p.is_dir());
+    let count = items.len();
+    let card = |visible: bool| -> Element<'a, Msg> {
+        let ink = |c: Color| if visible { c } else { Color::TRANSPARENT };
+        let mut content = row![
+            Icon::view(
+                if folder { Icon::Folder } else { Icon::File },
+                16.0,
+                ink(style::muted())
+            ),
+            text(name.clone())
+                .size(14)
+                .color(ink(style::text_color()))
+                .wrapping(text::Wrapping::None),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if count > 1 {
+            content = content.push(
+                container(
+                    text(count.to_string())
+                        .size(11)
+                        .font(style::text(Weight::Bold))
+                        .color(ink(palette.window)),
+                )
+                .padding([1, 7])
+                .style(move |_theme: &Theme| container::Style {
+                    background: visible.then(|| style::accent().into()),
+                    border: iced::Border::default().rounded(9),
+                    ..container::Style::default()
+                }),
+            );
+        }
+        container(content)
+            .padding([0, 12])
+            .height(ROW)
+            .max_width(320)
+            .align_y(Alignment::Center)
+            .clip(true)
+            .style(move |_theme: &Theme| container::Style {
+                background: Some(palette.raised.into()),
+                border: iced::Border {
+                    color: Color {
+                        a: 0.5 * lift,
+                        ..palette.accent
+                    },
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                shadow: iced::Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.55 * lift),
+                    offset: iced::Vector::new(0.0, 8.0 * lift),
+                    blur_radius: 20.0 * lift,
+                },
+                ..container::Style::default()
+            })
+            .into()
+    };
+    let mut pile = iced::widget::Stack::new();
+    for depth in (1..count.min(3)).rev() {
+        let shift = 4.0 * depth as f32 * lift;
+        pile = pile
+            .push(container(card(false)).padding(iced::Padding::new(0.0).left(shift).top(shift)));
+    }
+    pile.push(card(true)).into()
 }
 
 /// A row of the list (or of a folder's preview, which looks the same).
@@ -3064,6 +3290,11 @@ mod tests {
             find_scroll: Scroll::default(),
             history: Vec::new(),
             undoing: false,
+            drag: None,
+            hover: None,
+            alt: false,
+            files_hovering: false,
+            incoming: Vec::new(),
             parent: None,
             height: 700.0,
         };
@@ -3454,6 +3685,44 @@ mod tests {
         // Another key closes the panel and does its own thing.
         let _ = app.key(pressed('j'));
         assert!(app.sort_open.is_none());
+    }
+
+    #[test]
+    fn dragging_a_row_onto_a_folder_moves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        // c.txt is the third row; press on it and move a little: a click.
+        let _ = app.update(Msg::Click(2));
+        let _ = app.update(Msg::Pointer(iced::Point::new(10.0, 10.0)));
+        let _ = app.update(Msg::Pointer(iced::Point::new(12.0, 11.0)));
+        assert!(app.drag.as_ref().is_some_and(|d| !d.active));
+        // Further, over folder b: a drag; letting go moves it there.
+        let _ = app.update(Msg::Pointer(iced::Point::new(40.0, 60.0)));
+        let _ = app.update(Msg::Hover(Some(dir.path().join("b"))));
+        assert!(app.drop_target(&dir.path().join("b")));
+        let _ = app.update(Msg::Released);
+        assert!(app.drag.is_none());
+        assert!(eventually(|| dir.path().join("b/c.txt").exists()));
+        assert!(!dir.path().join("c.txt").exists());
+        // A press that never moves far is no drag at all.
+        let _ = app.update(Msg::Click(0));
+        let _ = app.update(Msg::Hover(Some(dir.path().join("b"))));
+        let _ = app.update(Msg::Released);
+        assert!(dir.path().join("a").exists());
+    }
+
+    #[test]
+    fn files_dropped_from_another_app_are_copied_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("photo.jpg"), "x").unwrap();
+        let mut app = app_in(dir.path());
+        let _ = app.update(Msg::FilesHovered);
+        assert!(app.dropping());
+        let _ = app.update(Msg::FileDropped(outside.path().join("photo.jpg")));
+        let _ = app.update(Msg::DropIncoming);
+        assert!(eventually(|| dir.path().join("photo.jpg").exists()));
+        assert!(outside.path().join("photo.jpg").exists());
     }
 
     #[test]

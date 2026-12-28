@@ -75,6 +75,11 @@ it, macOS's Quick Look opens directly, and on Linux the default app.
 | `z` | undo the last change: a move, rename, new folder, paste or bin (several times for older ones); nothing is deleted for good, undone copies go to the bin |
 | `E` | eject the drive this folder is on (removable drives also have a button) |
 
+With the mouse: drag rows onto a folder (in the list, the folder above or
+the sidebar) to move them there, holding Option to copy instead. Files
+dropped in from other apps are copied into the folder shown. Dragging out
+of Silverfish into other apps does not work yet.
+
 These act on the selection, or else the item under the cursor. A name
 that is taken becomes "name 2". Folders update on their own when their
 contents change.
