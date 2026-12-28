@@ -229,7 +229,8 @@ enum Msg {
     RenameChanged(String),
     RenameSubmit,
     /// Items went to the bin (how many), or did not.
-    Binned(Result<Vec<PathBuf>, String>),
+    /// Items went to the bin (where they were, where they went), or not.
+    Binned(Result<(Vec<PathBuf>, Vec<PathBuf>), String>),
     /// A change was taken back (what was done, where to put the cursor),
     /// or not.
     Undone(Result<(String, Option<PathBuf>), String>),
@@ -372,6 +373,8 @@ struct Silverfish {
     find_scroll: Scroll,
     /// Changes made, latest last, for `z`.
     history: Vec<ops::Done>,
+    /// Whether an undo is under way.
+    undoing: bool,
     /// The folder above and what is in it, for the parent column.
     parent: Option<(PathBuf, Vec<Entry>)>,
     height: f32,
@@ -440,6 +443,7 @@ impl Silverfish {
             finder: None,
             find_scroll: Scroll::default(),
             history: Vec::new(),
+            undoing: false,
             parent: None,
             height: start_size().height,
             locations: places::locations(&home),
@@ -992,6 +996,10 @@ impl Silverfish {
                 self.eject(drive)
             }
             Action::Undo => {
+                // One at a time: a later change may depend on an earlier.
+                if self.undoing {
+                    return Task::none();
+                }
                 let Some(done) = self.history.pop() else {
                     self.show(Toast::plain("Nothing to undo"));
                     return Task::none();
@@ -1002,6 +1010,7 @@ impl Silverfish {
                     return Task::none();
                 }
                 let home = self.home.clone();
+                self.undoing = true;
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || ops::undo(done, &home))
@@ -1100,7 +1109,7 @@ impl Silverfish {
                 Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || {
-                            bin::to_bin(&targets, &home).map(|()| targets)
+                            bin::to_bin(&targets, &home).map(|binned| (targets, binned))
                         })
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()))
@@ -1456,13 +1465,13 @@ impl Silverfish {
             }
             Msg::Binned(result) => {
                 match result {
-                    Ok(binned) => {
+                    Ok((originals, binned)) => {
                         self.selected.clear();
                         self.show(Toast::with_hint(
-                            format!("Moved {} to the bin", count_items(binned.len())),
+                            format!("Moved {} to the bin", count_items(originals.len())),
                             "z to undo",
                         ));
-                        self.remember(ops::Done::Binned(binned));
+                        self.remember(ops::Done::Binned { originals, binned });
                     }
                     Err(e) => {
                         eprintln!("silverfish: bin: {e}");
@@ -1528,6 +1537,7 @@ impl Silverfish {
                 }
             }
             Msg::Undone(result) => {
+                self.undoing = false;
                 match result {
                     Ok((what, select)) => {
                         self.show(Toast::plain(what));
@@ -1701,7 +1711,7 @@ impl Silverfish {
             || self.grab.is_some()
             || self.details_open.is_some()
             || self.sort_open.is_some()
-            || self.finder.is_some()
+            || self.finder.as_ref().is_some_and(find::Finder::busy)
             || now.saturating_duration_since(self.previewed_at) < FADE_IN
     }
 
@@ -3053,6 +3063,7 @@ mod tests {
             finder: None,
             find_scroll: Scroll::default(),
             history: Vec::new(),
+            undoing: false,
             parent: None,
             height: 700.0,
         };

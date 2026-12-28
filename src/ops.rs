@@ -40,6 +40,64 @@ fn exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// Whether `a` and `b` are the same item (one file under two spellings,
+/// on a disk where names ignore case).
+fn same_item(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+/// Moves `from` to `to` only if nothing is at `to`: checked and done in one
+/// step by the system, so nothing there is ever replaced. Fails with
+/// `AlreadyExists` when it is taken.
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| {
+        CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+    };
+    let (from_c, to_c) = (c(from)?, c(to)?);
+    #[cfg(target_os = "macos")]
+    let done = unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(target_os = "linux")]
+    let done = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from_c.as_ptr(),
+            libc::AT_FDCWD,
+            to_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let done: libc::c_int = {
+        let _ = (&from_c, &to_c);
+        -2
+    };
+    if done == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    // Disks that cannot rename exclusively (some network and FAT drives):
+    // look first, then rename.
+    let unsupported = done == -2
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS)
+        );
+    if !unsupported {
+        return Err(error);
+    }
+    if exists(to) {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    std::fs::rename(from, to)
+}
+
 /// Renames `path` to `name` in the same folder.
 pub fn rename(path: &Path, name: &str) -> Result<PathBuf, String> {
     let name = name.trim();
@@ -54,23 +112,33 @@ pub fn rename(path: &Path, name: &str) -> Result<PathBuf, String> {
     if target == path {
         return Ok(target);
     }
-    // Only a change of case may land on the same file (on macOS's disks
-    // names ignore case); anything else there is another item.
-    let same_file = path
-        .file_name()
-        .is_some_and(|old| old.to_string_lossy().to_lowercase() == name.to_lowercase());
-    if exists(&target) && !same_file {
-        return Err(format!("\u{201c}{name}\u{201d} already exists"));
+    let taken = || format!("\u{201c}{name}\u{201d} already exists");
+    if exists(&target) {
+        // Only the same item under another case (on a disk where names
+        // ignore case) may be renamed onto; anything else is another item.
+        if !same_item(path, &target) {
+            return Err(taken());
+        }
+        std::fs::rename(path, &target).map_err(|e| e.to_string())?;
+        return Ok(target);
     }
-    std::fs::rename(path, &target).map_err(|e| e.to_string())?;
-    Ok(target)
+    match rename_new(path, &target) {
+        Ok(()) => Ok(target),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(taken()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Makes a new folder in `dir`, named [`NEW_FOLDER`] (or a free variant).
 pub fn new_folder(dir: &Path) -> io::Result<PathBuf> {
-    let path = free_name(dir, NEW_FOLDER);
-    std::fs::create_dir(&path)?;
-    Ok(path)
+    loop {
+        let path = free_name(dir, NEW_FOLDER);
+        match std::fs::create_dir(&path) {
+            // Taken since it was looked at: the next.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            done => return done.map(|()| path),
+        }
+    }
 }
 
 /// How far a copy or move is, in bytes.
@@ -120,10 +188,10 @@ pub fn transfer(
             placed.push((item.clone(), item.clone()));
             continue;
         }
-        let target = free_name(dest, &name.to_string_lossy());
+        let name = name.to_string_lossy();
         if mode == Mode::Move {
-            match std::fs::rename(item, &target) {
-                Ok(()) => {
+            match move_fresh(item, dest, &name) {
+                Ok(target) => {
                     placed.push((item.clone(), target));
                     continue;
                 }
@@ -132,21 +200,16 @@ pub fn transfer(
                 Err(e) => return Err(fail(&placed, e.to_string())),
             }
         }
-        left.push((item.clone(), target));
+        left.push((item.clone(), name.into_owned()));
     }
     let mut state = Progress {
         done: 0,
         total: left.iter().map(|(item, _)| size_of(item)).sum(),
     };
     progress(state);
-    for (item, target) in left {
-        match copy(&item, &target, cancel, &mut state, &mut progress) {
-            Ok(()) => {}
-            Err(stop) => {
-                let _ = remove(&target);
-                return Err((placed, stop));
-            }
-        }
+    for (item, name) in left {
+        let target = copy_fresh(&item, dest, &name, cancel, &mut state, &mut progress)
+            .map_err(|stop| (placed.clone(), stop))?;
         if mode == Mode::Move
             && let Err(e) = remove(&item)
         {
@@ -155,6 +218,46 @@ pub fn transfer(
         placed.push((item, target));
     }
     Ok(placed)
+}
+
+/// Moves `item` into `dir` under `name` or the first free variant of it,
+/// never onto anything there.
+fn move_fresh(item: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
+    loop {
+        let target = free_name(dir, name);
+        match rename_new(item, &target) {
+            // Taken since it was looked at: the next.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            done => return done.map(|()| target),
+        }
+    }
+}
+
+/// Copies `item` into `dir` under `name` or the first free variant. Only
+/// what this copy made is removed when it stops.
+fn copy_fresh(
+    item: &Path,
+    dir: &Path,
+    name: &str,
+    cancel: &AtomicBool,
+    state: &mut Progress,
+    progress: &mut impl FnMut(Progress),
+) -> Result<PathBuf, Stopped> {
+    loop {
+        let target = free_name(dir, name);
+        let mut made = false;
+        match copy(item, &target, &mut made, cancel, state, progress) {
+            Ok(()) => return Ok(target),
+            Err(fail) => {
+                if made {
+                    let _ = remove(&target);
+                } else if fail.taken() {
+                    continue;
+                }
+                return Err(fail.into());
+            }
+        }
+    }
 }
 
 /// Items placed, from where to where; on a stop, those placed so far and
@@ -175,7 +278,11 @@ pub enum Done {
     /// Copies made.
     Copied(Vec<PathBuf>),
     /// Items sent to the bin, by where they were.
-    Binned(Vec<PathBuf>),
+    /// Where they were, and where in the bin they went (when known).
+    Binned {
+        originals: Vec<PathBuf>,
+        binned: Vec<PathBuf>,
+    },
 }
 
 /// Takes `done` back. Nothing is deleted for good: copies and a new folder
@@ -191,9 +298,17 @@ pub fn undo(done: Done, home: &Path) -> Result<(String, Option<PathBuf>), String
     match done {
         Done::Renamed { from, to } => {
             if exists(&from) {
-                return Err(taken(&from));
+                // Only a change of case: the same item.
+                if !same_item(&from, &to) {
+                    return Err(taken(&from));
+                }
+                std::fs::rename(&to, &from).map_err(|e| e.to_string())?;
+            } else {
+                rename_new(&to, &from).map_err(|e| match e.kind() {
+                    io::ErrorKind::AlreadyExists => taken(&from),
+                    _ => e.to_string(),
+                })?;
             }
-            std::fs::rename(&to, &from).map_err(|e| e.to_string())?;
             Ok(("Name put back".into(), Some(from)))
         }
         Done::Made(folder) => {
@@ -207,19 +322,35 @@ pub fn undo(done: Done, home: &Path) -> Result<(String, Option<PathBuf>), String
         Done::Moved(pairs) => {
             let mut back = Vec::new();
             for (from, to) in pairs.into_iter().filter(|(from, to)| from != to) {
-                if exists(&from) {
-                    return Err(taken(&from));
-                }
-                match std::fs::rename(&to, &from) {
+                match rename_new(&to, &from) {
                     Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        return Err(taken(&from));
+                    }
                     // It went to another disk: copy it back, then remove.
                     Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
                         let mut state = Progress::default();
-                        copy(&to, &from, &AtomicBool::new(false), &mut state, &mut |_| {})
-                            .map_err(|stop| match stop {
-                                Stopped::Failed(e) => e,
-                                Stopped::Cancelled => "stopped".into(),
-                            })?;
+                        let mut made = false;
+                        let copied = copy(
+                            &to,
+                            &from,
+                            &mut made,
+                            &AtomicBool::new(false),
+                            &mut state,
+                            &mut |_| {},
+                        );
+                        if let Err(fail) = copied {
+                            // Only what this made goes; something already
+                            // there stays.
+                            if made {
+                                let _ = remove(&from);
+                            }
+                            return Err(if fail.taken() {
+                                taken(&from)
+                            } else {
+                                Stopped::from(fail).to_string()
+                            });
+                        }
                         remove(&to).map_err(|e| e.to_string())?;
                     }
                     Err(e) => return Err(e.to_string()),
@@ -246,13 +377,18 @@ pub fn undo(done: Done, home: &Path) -> Result<(String, Option<PathBuf>), String
                 None,
             ))
         }
-        Done::Binned(originals) => {
-            // Where each went in the bin, from the bin's own records.
-            let binned: Vec<PathBuf> = crate::bin::origins(home)
-                .into_iter()
-                .filter(|(_, original)| originals.contains(original))
-                .map(|(binned, _)| binned)
-                .collect();
+        Done::Binned { originals, binned } => {
+            // Where each went in the bin: as noted when binning, else from
+            // the bin's own records.
+            let binned: Vec<PathBuf> = if binned.is_empty() {
+                crate::bin::origins(home)
+                    .into_iter()
+                    .filter(|(_, original)| originals.contains(original))
+                    .map(|(binned, _)| binned)
+                    .collect()
+            } else {
+                binned.into_iter().filter(|b| exists(b)).collect()
+            };
             if binned.is_empty() {
                 return Err("Could not undo: not found in the bin".into());
             }
@@ -292,41 +428,88 @@ fn size_of(path: &Path) -> u64 {
     }
 }
 
+/// Why copying one item stopped.
+enum CopyFail {
+    Cancelled,
+    Io(PathBuf, io::Error),
+}
+
+impl CopyFail {
+    /// Whether the name to copy to was taken.
+    fn taken(&self) -> bool {
+        matches!(self, CopyFail::Io(_, e) if e.kind() == io::ErrorKind::AlreadyExists)
+    }
+}
+
+impl From<CopyFail> for Stopped {
+    fn from(fail: CopyFail) -> Self {
+        match fail {
+            CopyFail::Cancelled => Stopped::Cancelled,
+            CopyFail::Io(path, e) => Stopped::Failed(format!("{}: {e}", path.display())),
+        }
+    }
+}
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stopped::Cancelled => f.write_str("stopped"),
+            Stopped::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Copies `from` to `to`, which must not exist: everything is made new,
+/// nothing is written over. `made` turns true once `to` is made, so a
+/// caller knows whether there is anything of its own to clean up.
+/// Files that are neither files, folders nor links (pipes, sockets,
+/// devices) are refused: reading them could wait forever.
 fn copy(
     from: &Path,
     to: &Path,
+    made: &mut bool,
     cancel: &AtomicBool,
     state: &mut Progress,
     progress: &mut impl FnMut(Progress),
-) -> Result<(), Stopped> {
-    let failed = |e: io::Error| Stopped::Failed(format!("{}: {e}", from.display()));
+) -> Result<(), CopyFail> {
+    let failed = |e: io::Error| CopyFail::Io(from.to_path_buf(), e);
     if cancel.load(Ordering::Relaxed) {
-        return Err(Stopped::Cancelled);
+        return Err(CopyFail::Cancelled);
     }
     let meta = std::fs::symlink_metadata(from).map_err(failed)?;
-    if meta.file_type().is_symlink() {
+    let kind = meta.file_type();
+    if kind.is_symlink() {
         let target = std::fs::read_link(from).map_err(failed)?;
         std::os::unix::fs::symlink(target, to).map_err(failed)?;
-    } else if meta.is_dir() {
+        *made = true;
+    } else if kind.is_dir() {
         std::fs::create_dir(to).map_err(failed)?;
+        *made = true;
         for entry in std::fs::read_dir(from).map_err(failed)? {
             let entry = entry.map_err(failed)?;
+            let mut inner = false;
             copy(
                 &entry.path(),
                 &to.join(entry.file_name()),
+                &mut inner,
                 cancel,
                 state,
                 progress,
             )?;
         }
         std::fs::set_permissions(to, meta.permissions()).map_err(failed)?;
-    } else {
+    } else if kind.is_file() {
         let mut reader = std::fs::File::open(from).map_err(failed)?;
-        let mut writer = std::fs::File::create(to).map_err(failed)?;
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)
+            .map_err(failed)?;
+        *made = true;
         let mut buffer = vec![0; 1 << 20];
         loop {
             if cancel.load(Ordering::Relaxed) {
-                return Err(Stopped::Cancelled);
+                return Err(CopyFail::Cancelled);
             }
             let n = reader.read(&mut buffer).map_err(failed)?;
             if n == 0 {
@@ -341,11 +524,14 @@ fn copy(
         if let Ok(modified) = meta.modified() {
             let _ = writer.set_modified(modified);
         }
+    } else {
+        return Err(failed(io::Error::other(
+            "a special file (a pipe, socket or device), which cannot be copied",
+        )));
     }
     Ok(())
 }
 
-/// Removes `path`, through folders, without following links.
 fn remove(path: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
@@ -528,5 +714,85 @@ mod tests {
         let made = new_folder(root).unwrap();
         undo(Done::Made(made.clone()), &home).unwrap();
         assert!(!made.exists());
+    }
+
+    #[test]
+    fn renames_never_replace_another_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("notes.txt"), "a").unwrap();
+        std::fs::write(root.join("other.txt"), "b").unwrap();
+        assert!(rename(&root.join("notes.txt"), "other.txt").is_err());
+        assert_eq!(read(&root.join("other.txt")), "b");
+        // A change of case only: allowed, and taken back by undo.
+        let renamed = rename(&root.join("notes.txt"), "NOTES.txt").unwrap();
+        assert_eq!(read(&renamed), "a");
+        undo(
+            Done::Renamed {
+                from: root.join("notes.txt"),
+                to: renamed,
+            },
+            root,
+        )
+        .unwrap();
+        let names: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"notes.txt".to_owned()), "{names:?}");
+    }
+
+    #[test]
+    fn copies_never_write_over_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("dest")).unwrap();
+        std::fs::write(root.join("dest/a"), "keep").unwrap();
+        // Something appears at the name between choosing it and copying.
+        let mut made = false;
+        let mut state = Progress::default();
+        std::fs::write(root.join("a"), "new").unwrap();
+        let result = copy(
+            &root.join("a"),
+            &root.join("dest/a"),
+            &mut made,
+            &AtomicBool::new(false),
+            &mut state,
+            &mut |_| {},
+        );
+        assert!(result.is_err_and(|f| f.taken()));
+        assert!(!made);
+        assert_eq!(read(&root.join("dest/a")), "keep");
+        // copy_fresh takes the next free name instead.
+        let target = copy_fresh(
+            &root.join("a"),
+            &root.join("dest"),
+            "a",
+            &AtomicBool::new(false),
+            &mut state,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(target, root.join("dest/a 2"));
+        assert_eq!(read(&root.join("dest/a")), "keep");
+    }
+
+    #[test]
+    fn special_files_are_refused_not_waited_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let fifo = root.join("pipe");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        std::fs::create_dir(root.join("dest")).unwrap();
+        let result = transfer(
+            std::slice::from_ref(&fifo),
+            &root.join("dest"),
+            Mode::Copy,
+            &AtomicBool::new(false),
+            |_| {},
+        );
+        assert!(result.is_err());
+        assert!(!root.join("dest/pipe").exists());
     }
 }

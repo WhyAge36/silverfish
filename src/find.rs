@@ -31,6 +31,8 @@ pub struct Finder {
     found: Arc<AtomicUsize>,
     /// The result under the cursor, read once for the preview.
     selected: Option<Entry>,
+    /// Whether matching was still going at the last look.
+    matching: bool,
 }
 
 impl Finder {
@@ -59,6 +61,7 @@ impl Finder {
             stop,
             found,
             selected: None,
+            matching: false,
         }
     }
 
@@ -76,13 +79,21 @@ impl Finder {
     /// Takes in what the walk and the matching have done since; true when
     /// the results changed.
     pub fn tick(&mut self) -> bool {
-        let changed = self.nucleo.tick(5).changed;
+        let status = self.nucleo.tick(5);
+        let changed = status.changed;
+        self.matching = status.running || status.changed;
         self.cursor = self.cursor.min(self.count().saturating_sub(1));
         let path = self.path(self.cursor);
         if self.selected.as_ref().map(|e| &e.path) != path.as_ref() {
             self.selected = path.and_then(|p| Entry::at(p).ok());
         }
         changed
+    }
+
+    /// Whether there is anything still to show: the walk or the matching
+    /// going on. Idle, nothing needs drawing again.
+    pub fn busy(&self) -> bool {
+        self.walking() || self.matching
     }
 
     /// Whether the walk is still going.

@@ -132,6 +132,11 @@ pub fn make(entry: &Entry, show_hidden: bool, still_wanted: impl Fn() -> bool) -
                 .map_err(|e| e.to_string()),
         ),
         Kind::Broken => Preview::Nothing,
+        // Pipes, sockets and devices have nothing to show, and reading one
+        // could wait forever.
+        Kind::File if !std::fs::metadata(&entry.path).is_ok_and(|m| m.is_file()) => {
+            Preview::Nothing
+        }
         Kind::File => {
             let ext = extension(&entry.path);
             if ext == "svg" {
@@ -330,7 +335,14 @@ fn picture(path: &Path) -> Option<Preview> {
 
 /// Whether the file at `path` is text, going by its start.
 pub fn is_text(path: &Path) -> bool {
-    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    // Pipes and devices are not read: that could wait forever.
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let size = meta.len();
     // An empty file is fine to write in.
     size == 0 || text(path, size).is_some()
 }

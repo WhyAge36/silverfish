@@ -48,20 +48,27 @@ fn write_notes(home: &Path, notes: &[(PathBuf, PathBuf)]) -> std::io::Result<()>
         }
         text.push_str(&format!("{b}\t{o}\n"));
     }
-    std::fs::write(path, text)
+    // Written whole beside it, then put in its place: never half written.
+    let fresh = path.with_extension("new");
+    std::fs::write(&fresh, text)?;
+    std::fs::rename(fresh, path)
 }
 
 /// Notes that `binned` came from `original`.
 fn note(home: &Path, moved: Vec<(PathBuf, PathBuf)>) {
     let mut notes = read_notes(home);
+    // A name in the bin used before (the bin emptied since) is this item's
+    // now.
+    notes.retain(|(binned, _)| !moved.iter().any(|(new, _)| new == binned));
     notes.extend(moved);
     if let Err(e) = write_notes(home, &notes) {
         eprintln!("silverfish: noting the bin: {e}");
     }
 }
 
-/// Moves `paths` to the bin.
-pub fn to_bin(paths: &[PathBuf], home: &Path) -> Result<(), String> {
+/// Moves `paths` to the bin. Says where in the bin each went, when the
+/// system tells (macOS); on Linux, nothing.
+pub fn to_bin(paths: &[PathBuf], home: &Path) -> Result<Vec<PathBuf>, String> {
     #[cfg(target_os = "macos")]
     {
         use objc2_foundation::{NSFileManager, NSString, NSURL};
@@ -83,13 +90,16 @@ pub fn to_bin(paths: &[PathBuf], home: &Path) -> Result<(), String> {
                 }
             }
         }
+        let binned = moved.iter().map(|(binned, _)| binned.clone()).collect();
         note(home, moved);
-        failed.map_or(Ok(()), Err)
+        failed.map_or(Ok(binned), Err)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = home;
-        trash::delete_all(paths).map_err(|e| e.to_string())
+        trash::delete_all(paths)
+            .map(|()| Vec::new())
+            .map_err(|e| e.to_string())
     }
 }
 
