@@ -11,6 +11,9 @@ over), images (PNG, JPEG, GIF, WebP, BMP, TIFF, SVG) and the start of text
 files, with code coloured; for the rest (PDFs, video, documents, HEIC
 photos) it asks Quick Look on macOS, and on Linux shows the thumbnail
 another app has cached.
+Very wide windows (from 1500 points) also show the folder above on the
+left; narrow ones (below 860) drop the preview, and detail columns that do
+not fit beside a name are left out.
 `silverfish [path]` opens a folder, or a file's folder with it selected.
 
     nix run github:WhyAge36/silverfish

@@ -54,6 +54,8 @@ const PATH_BAR: f32 = 30.0;
 const GAP: f32 = 13.0;
 /// Narrower windows show no preview: the list takes its place.
 const NARROW: f32 = 860.0;
+/// Wider windows also show the folder above, left of the list.
+const WIDE: f32 = 1500.0;
 /// Room a name keeps in the list; detail columns that do not fit beside
 /// it are left out.
 const NAME_ROOM: f32 = 150.0;
@@ -84,10 +86,23 @@ fn main() -> iced::Result {
         .default_font(style::BODY)
         .window(dusk::window::settings(
             "silverfish",
-            Size::new(1100.0, 700.0),
+            start_size(),
             Size::new(480.0, 380.0),
         ))
         .run()
+}
+
+/// The window's size when it opens. Developer aid: screenshot builds take
+/// `SILVERFISH_SCREENSHOT_WIDTH`, to see wide and narrow layouts.
+fn start_size() -> Size {
+    let width = if cfg!(feature = "screenshot") {
+        std::env::var("SILVERFISH_SCREENSHOT_WIDTH")
+            .ok()
+            .and_then(|w| w.parse().ok())
+    } else {
+        None
+    };
+    Size::new(width.unwrap_or(1100.0), 700.0)
 }
 
 /// What a key asks for, apart from how it was typed.
@@ -196,6 +211,10 @@ enum Msg {
     Focus(bool),
     /// The window's new size.
     Resized(Size),
+    /// The folder above was read.
+    ParentLoaded(PathBuf, Result<Vec<Entry>, String>),
+    /// Show this item in its folder.
+    Reveal(PathBuf),
     FindChanged(String),
     FindSubmit,
     FindScrolled(scrollable::Viewport),
@@ -346,6 +365,9 @@ struct Silverfish {
     find_scroll: Scroll,
     /// Changes made, latest last, for `z`.
     history: Vec<ops::Done>,
+    /// The folder above and what is in it, for the parent column.
+    parent: Option<(PathBuf, Vec<Entry>)>,
+    height: f32,
 }
 
 impl Silverfish {
@@ -402,10 +424,12 @@ impl Silverfish {
                 columns
             },
             details_open: None,
-            width: 1100.0,
+            width: start_size().width,
             finder: None,
             find_scroll: Scroll::default(),
             history: Vec::new(),
+            parent: None,
+            height: start_size().height,
             locations: places::locations(&home),
             home,
             folder: PathBuf::new(),
@@ -491,7 +515,8 @@ impl Silverfish {
         let number = self.loading;
         let folder = self.folder.clone();
         let bin = places::bin(&self.home);
-        Task::perform(
+        let parent = self.load_parent();
+        let read = Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     fs::read_folder(&folder).map_err(|e| describe(&e, folder == bin))
@@ -500,6 +525,29 @@ impl Silverfish {
                 .unwrap_or_else(|e| Err(e.to_string()))
             },
             move |result| Msg::Loaded(number, result),
+        );
+        Task::batch([read, parent])
+    }
+
+    /// Reads the folder above, for the parent column, unless it is read.
+    fn load_parent(&self) -> Task<Msg> {
+        let Some(above) = self.folder.parent().map(Path::to_path_buf) else {
+            return Task::none();
+        };
+        if self.parent.as_ref().is_some_and(|(path, _)| *path == above) {
+            return Task::none();
+        }
+        Task::perform(
+            async move {
+                let path = above.clone();
+                let read = tokio::task::spawn_blocking(move || {
+                    fs::read_folder(&path).map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                (above, read)
+            },
+            |(above, read)| Msg::ParentLoaded(above, read),
         )
     }
 
@@ -517,6 +565,11 @@ impl Silverfish {
         // An item that went away leaves the cursor where it was, on the
         // next one.
         let fallback = if same { self.cursor } else { 0 };
+        // Entering a folder: the one left is the folder above now, read
+        // already.
+        if !same && self.folder.parent() == Some(self.entries_folder.as_path()) {
+            self.parent = Some((self.entries_folder.clone(), self.entries.clone()));
+        }
         let slide = self.slide_next.take();
         if !same && let Some(direction) = slide {
             self.slide = Some((direction, Instant::now()));
@@ -1415,7 +1468,20 @@ impl Silverfish {
                 }
             }
             Msg::Act(action) => return self.act(action),
-            Msg::Resized(size) => self.width = size.width,
+            Msg::Resized(size) => {
+                self.width = size.width;
+                self.height = size.height;
+            }
+            Msg::ParentLoaded(path, read) => {
+                if self.folder.parent() == Some(path.as_path()) {
+                    self.parent = Some((path, read.unwrap_or_default()));
+                }
+            }
+            Msg::Reveal(path) => {
+                if let Some(folder) = path.parent().map(Path::to_path_buf) {
+                    return self.go(folder, Some(path));
+                }
+            }
             Msg::Undone(result) => {
                 match result {
                     Ok((what, select)) => {
@@ -1689,22 +1755,30 @@ impl Silverfish {
                 } else {
                     space().width(1).into()
                 };
-            row![
-                list,
-                between,
-                container(preview).width(Length::Fill).height(Length::Fill),
-            ]
-            .spacing((GAP - 1.0) / 2.0)
+            let mut columns = row![].spacing((GAP - 1.0) / 2.0);
+            if self.shows_parent() {
+                columns = columns.push(
+                    container(self.parent_column())
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                );
+                columns = columns.push(divider());
+            }
+            columns
+                .push(list)
+                .push(between)
+                .push(container(preview).width(Length::Fill).height(Length::Fill))
         } else {
             row![list]
         };
+        let pitch = if self.shows_parent() { 3.0 } else { 2.0 };
         let columns: Element<'_, Msg> = match self.slide {
             Some((direction, since)) => {
                 let left = 1.0 - self.progress(since, SLIDE);
                 dusk::slide::slide(columns, move |bounds| {
                     // One column over; alone, the list comes part of the way.
                     let shift = if wide {
-                        (bounds.width + GAP) / 2.0
+                        (bounds.width + GAP) / pitch
                     } else {
                         bounds.width * 0.35
                     };
@@ -1761,6 +1835,54 @@ impl Silverfish {
             .into(),
             None => window,
         }
+    }
+
+    /// The folder above, quiet, with the folder shown marked; it is what
+    /// `h` slides into the list's place.
+    fn parent_column(&self) -> Element<'_, Msg> {
+        let Some((path, entries)) = &self.parent else {
+            return space().into();
+        };
+        if self.folder.parent() != Some(path.as_path()) {
+            return space().into();
+        }
+        let shown: Vec<&Entry> = entries
+            .iter()
+            .filter(|e| self.show_hidden || !e.hidden)
+            .collect();
+        let here = shown.iter().position(|e| e.path == self.folder);
+        // Enough rows to fill the column, starting so the folder shown is
+        // in view.
+        let rows = ((self.height - 140.0) / ROW).max(1.0) as usize;
+        let start = here.map_or(0, |at| (at + 3).saturating_sub(rows));
+        let palette = style::palette();
+        let column = Column::with_children(shown.iter().skip(start).take(rows + 1).map(|entry| {
+            let marked = Some(&entry.path) == Some(&self.folder);
+            let background = if marked {
+                style::mix(palette.window, palette.selected, 0.4)
+            } else {
+                palette.window
+            };
+            let color = if marked {
+                style::text_color()
+            } else if entry.hidden {
+                style::faint()
+            } else {
+                style::muted()
+            };
+            let target = if entry.is_folder() {
+                Msg::Go(entry.path.clone())
+            } else {
+                Msg::Reveal(entry.path.clone())
+            };
+            mouse_area(row_box(
+                faded(text(display_name(entry)).size(14).color(color), background),
+                background,
+            ))
+            .on_press(target)
+            .into()
+        }));
+        container(column).height(Length::Fill).clip(true).into()
     }
 
     /// The columns, each with its letter, and whether it is shown.
@@ -1987,13 +2109,20 @@ impl Silverfish {
         self.width >= NARROW
     }
 
+    /// Whether it is wide enough for the folder above too.
+    fn shows_parent(&self) -> bool {
+        self.width >= WIDE
+    }
+
     /// The detail columns that fit beside a name, in order: the rest are
     /// left out until the window is wider.
     fn fitting_columns(&self) -> Vec<details::Column> {
         // The window's padding, the sidebar and its divider, the rows' own
         // padding.
         let mut room = self.width - 20.0 - SIDEBAR_WIDTH - 13.0;
-        if self.shows_preview() {
+        if self.shows_parent() {
+            room = (room - 2.0 * GAP) / 3.0;
+        } else if self.shows_preview() {
             room = (room - GAP) / 2.0;
         }
         room -= 20.0 + NAME_ROOM;
@@ -2810,6 +2939,8 @@ mod tests {
             finder: None,
             find_scroll: Scroll::default(),
             history: Vec::new(),
+            parent: None,
+            height: 700.0,
         };
         let _ = app.go(root.to_path_buf(), None);
         finish(&mut app);
@@ -3159,6 +3290,26 @@ mod tests {
         }
         assert!(!dir.path().join("fresh").exists());
         assert!(!dir.path().join(ops::NEW_FOLDER).exists());
+    }
+
+    #[test]
+    fn wide_windows_show_the_folder_above() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        app.width = 1700.0;
+        assert!(app.shows_parent());
+        // Entering a folder keeps the one left as the folder above.
+        press(&mut app, "l");
+        assert_eq!(app.folder, dir.path().join("a"));
+        let (above, entries) = app.parent.as_ref().unwrap();
+        assert_eq!(above, dir.path());
+        assert!(entries.iter().any(|e| e.path == dir.path().join("a")));
+        // Fewer columns fit beside a name with three columns than with two.
+        app.details = details::Column::ALL.to_vec();
+        let three = app.fitting_columns().len();
+        app.width = 1400.0;
+        assert!(!app.shows_parent());
+        assert!(app.fitting_columns().len() >= three);
     }
 
     #[test]
